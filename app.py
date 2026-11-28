@@ -1,3 +1,36 @@
+"""
+app.py - the Streamlit user interface of Iszyodds.
+==================================================
+
+WHAT THIS FILE DOES
+-------------------
+This is the page the user sees. Streamlit turns a plain Python script into a web app: every
+`st.something(...)` call draws one widget or one block of text, and the whole script reruns
+top-to-bottom each time the user clicks a button or changes a widget.
+
+Since a script reruns constantly, all the "thinking" lives elsewhere:
+    v3_logic.py              -> the prediction maths and text parsing
+    data_fetcher_v4_3_2.py   -> all data sources (API, LLMs, caches, logs)
+app.py only collects input, calls those two modules, and renders the result.
+
+THE LAYOUT
+----------
+    sidebar     connections (API/LLM keys), mode (strict / lenient), bankroll, team cache
+    tab1 Match        pick ONE match (today / manual / past / future) and predict it
+    tab2 Safe matches scan a whole day, predict each match, rank the safest
+    tab3 Ask          free-text box: "Arsenal vs Chelsea?", "top 5 games tomorrow"
+    tab4 Backtest     predict a past date using only pre-kickoff data, then score it
+    tab5 Audit        a written explanation of the methodology
+    tab6 Logs         browse/download the CSVs, refresh results, clear the logs
+
+HOW TO READ THIS FILE
+---------------------
+Start with the three shared helpers (run_prediction, show_source_msg,
+render_scan_result) because every tab calls one of them. Then read the tabs in order.
+"""
+
+# Streamlit does not need most of these imports itself - they are for the helpers below and
+# for the small pieces of work the UI does directly (dates, json, csv).
 import re
 import json
 import streamlit as st
@@ -12,12 +45,20 @@ from data_fetcher_v4_3_2 import (
     explain_prediction, lagos_today, FINISHED_STATUSES, UPCOMING_STATUSES, get_gemini_key,
 )
 
+# ---------- page setup ----------
+# set_page_config must be the FIRST Streamlit call in the script; Streamlit raises an error
+# otherwise. `layout="wide"` uses the full browser width, which the tables need.
 st.set_page_config(page_title="Iszyodds", page_icon="⚽", layout="wide")
 
 st.title("⚽ Iszyodds")
 st.caption("Football match predictions from live fixtures. Strict mode uses verified API data only; lenient (AI-mode) lets the LLM supply the data - always marked AI-mode, never verified.")
 
+# ---------- secrets ----------
+# Read the API keys once. Everything below reuses these two variables (plus gemini_key),
+# so there is a single place where keys enter the app.
 api_key, groq_key = get_secrets()
+# `with st.sidebar:` puts every widget created inside the block into the left sidebar.
+# Nothing here affects the prediction maths - it only configures and reports.
 with st.sidebar:
     st.header("Connections")
     if api_key:
@@ -33,6 +74,9 @@ with st.sidebar:
         st.success(f"Gemini (Google): connected ({gemini_key[:6]}...) - automatic fallback when Groq fails/exhausts its free tier")
     else:
         st.info("Gemini (Google): not configured - add GOOGLE_API_KEY (AIza...) to secrets as an extra fallback")
+    # The next four lines probe the LOCAL Ollama server (port 11434). `requests.get` with a
+    # 2-second timeout is a liveness check: success means the model server is running.
+    # The bare `except:` treats "connection refused" as "not running", which is normal.
     try:
         import requests
         r = requests.get("http://localhost:11434/api/tags", timeout=2)
@@ -48,15 +92,20 @@ with st.sidebar:
         index=0,
         help="Strict: API-Football verified data only, otherwise no prediction. Lenient (AI-mode): the LLM provides fixtures and stats for every feature; estimates are always marked AI-mode, max 0.5% stake, never verified."
     )
-    mode = "strict" if mode_label.startswith("Strict") else "lenient"
-    lenient = (mode == "lenient")
+    mode = "strict" if mode_label.startswith("Strict") else "lenient"  # one canonical value, used everywhere
+    lenient = (mode == "lenient")  # convenience boolean
     st.caption("Lenient mode: every feature (match lists, safest matches, ask, backtest) runs on LLM data when the API is unavailable." if lenient
                else "Strict mode: no genuine API data → no prediction. LLM is used for explanations only.")
 
-    bankroll = st.number_input("Bankroll ($)", min_value=10, value=1000, step=100)
-    cache = load_team_cache()
+    bankroll = st.number_input("Bankroll ($)", min_value=10, value=1000, step=100)  # the money the stake % is taken from
+    cache = load_team_cache()  # {team: id} - also used by the Ask tab
     with st.expander(f"Cached teams ({len(cache)})"):
         st.json(cache)
+
+
+# ---------- the six tabs ----------
+# st.tabs returns one object per tab. Using `with tab1:` later in the file fills that tab,
+# which means the script structure mirrors the on-screen layout exactly.
 
 tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(["🎯 Match", "🛡️ Safe matches", "💬 Ask", "🔬 Backtest", "📊 Audit", "🗂 Logs"])
 
@@ -64,8 +113,14 @@ tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(["🎯 Match", "🛡️ Safe matche
 def run_prediction(home, away, games_played, use_llm, fixture=None):
     """Shared fetch+predict+render. Binds the selected fixture (id, kickoff UTC/Lagos, as_of)
     to the prediction and to the v2 history log. Used by tab1 and tab3."""
+    # Shared "fetch data -> predict -> log -> render" flow. Used by tab1 (Match) and
+    # tab3 (Ask), so both produce identical output and identical history rows.
+    #
+    # `fixture` is the selected fixture dict (or None for a free-text/manual match). It is
+    # what turns a prediction into a FIXTURE-BOUND prediction: id, league, kickoff in
+    # UTC + Lagos time, status, and the as_of cutoff all come from it.
     # --- Stage 1: fixture binding ---
-    fixture_id, league_name, kick_utc, kick_local, as_of, result = "", "", "", "", None, ""
+    fixture_id, league_name, kick_utc, kick_local, as_of, result = "", "", "", "", None, ""  # Stage 1 defaults
     if fixture:
         fixture_id = fixture.get("fixture_id") or ""
         league_name = fixture.get("league", "")
@@ -77,21 +132,31 @@ def run_prediction(home, away, games_played, use_llm, fixture=None):
             result = "H" if hg_ > ag_ else ("A" if ag_ > hg_ else "D")
 
     with st.spinner(f"Fetching genuine data ({mode} mode, as_of={str(as_of)[:16] or 'now'})..."):
+        # `st.spinner` shows a small "working..." animation while the block runs, which
+        # matters here because two network fetches plus a prediction can take seconds.
         h_form, h_season, hs_src, hs_detail, hs_flag = fetch_team_data(home, "home", games_played, use_llm=use_llm, mode=mode, before=as_of)
         a_form, a_season, aw_src, aw_detail, aw_flag = fetch_team_data(away, "away", games_played, use_llm=use_llm, mode=mode, before=as_of)
 
+        # Falsy means None or [] -> at least one side has no usable data. Strict mode is
+        # designed to stop here (FLAGGED, 0% stake) instead of predicting anyway.
         if not h_form or not a_form:
             st.error(f"FLAGGED INADEQUATE - AVOID 0% (strict: no genuine data, no prediction)\nHome: {hs_src} - {hs_detail}\nAway: {aw_src} - {aw_detail}")
             log_flagged_match(f"{home} vs {away}" + (f" (fixture {fixture_id})" if fixture_id else ""), "both", games_played,
                               f"Home: {hs_detail} | Away: {aw_detail}", f"{hs_src} | {aw_src}", "FLAGGED - NO GENUINE DATA")
             return
 
-        final_pred, status, diff, diff_enh, is_unverified = predict_v4_3(
+        final_pred, status, diff, diff_enh, is_unverified = predict_v4_3(  # the engine call
             h_form, a_form, home, away, bankroll, lenient=lenient, home_season=h_season, away_season=a_season)
         stake_amount, stake_label = calculate_bankroll_stake_v4_3(status, bankroll)
+        # The status string produced by the engine ("SURE - 2%", "AVOID 0%", ...) is the
+        # single source of truth for risk; this call converts it into money. Keeping stake
+        # sizing in one place means the UI can never disagree with the log.
 
         # --- v2 history: fixture-bound, timezone-aware, with snapshot + model version ---
         data_quality = "VERIFIED (full API stats)" if not is_unverified else "UNVERIFIED (partial/estimated)"
+        # Log FIRST, render SECOND: the history row is written even if rendering fails, so
+        # the audit trail never has holes. Snapshots are the exact data used, truncated to
+        # 3500 characters so the CSV stays a reasonable size.
         log_prediction_v2({
             "fixture_id": fixture_id, "home": home, "away": away, "league": league_name,
             "kickoff_utc": kick_utc, "kickoff_local": kick_local, "as_of": str(as_of or ""),
@@ -104,13 +169,17 @@ def run_prediction(home, away, games_played, use_llm, fixture=None):
             log_flagged_match(f"{home} vs {away}" + (f" (fixture {fixture_id})" if fixture_id else ""), "both", games_played, final_pred, f"{hs_src} | {aw_src}", status)
 
         # hallucination badge - estimates are never presented as verified
-        src_all = f"{hs_src} | {aw_src}".upper()
-        hallucinated = ("HALLUCINATED" in src_all) or ("SYNTHETIC" in src_all)
-        badge = " 🤖 AI-mode (estimated data)" if (lenient and hallucinated) else ""
+        src_all = f"{hs_src} | {aw_src}".upper()  # look for the honesty labels
+        hallucinated = ("HALLUCINATED" in src_all) or ("SYNTHETIC" in src_all)  # estimated data?
+        badge = " 🤖 AI-mode (estimated data)" if (lenient and hallucinated) else ""  # shown next to the pick
 
         if fixture:
             st.write(f"📌 **Fixture #{fixture_id}** — {league_name} — kickoff **{kick_utc} UTC** — **{kick_local}** (Lagos) — status {fixture.get('status')}"
                      + (f" — result {result}" if result else ""))
+        # ----- render the result -----
+        # Four visual states, chosen by the status string. The colour carries meaning:
+        # green = strong verified pick, red = no bet, yellow = AI-mode/partial data,
+        # blue = information only.
         if "SURE" in status and not is_unverified:
             st.success(f"{final_pred}\n\n{status}\n\nStake: ${stake_amount:.0f} ({stake_label}) | Bankroll: ${bankroll}")
         elif "FLAGGED" in status or "AVOID" in status:
@@ -120,6 +189,9 @@ def run_prediction(home, away, games_played, use_llm, fixture=None):
         else:
             st.info(f"{final_pred}{badge}\n\n{status}\n\nStake: ${stake_amount:.0f}")
 
+        # An expander is a collapsible panel: closed by default, so the page stays readable
+        # while every number used by the model is still one click away. This is the "show
+        # your work" section of the app.
         with st.expander("📊 Data Sources, Quality & Snapshots"):
             st.write(f"Data quality: {data_quality} | Mode: {mode} | Model: {MODEL_VERSION}")
             st.write(f"Home Source: {hs_src}")
@@ -134,6 +206,8 @@ def run_prediction(home, away, games_played, use_llm, fixture=None):
                 st.json(h_season)
             st.write(f"**{away} form games:**")
             st.json(a_form)
+        # Optional written explanation. Note that it is only TEXT - the statistics above have
+        # already been fixed, so an LLM mistake here cannot change the pick or the stake.
         if use_llm:
             expl = explain_prediction(final_pred, status, home, away, diff, groq_key=groq_key)
             if expl:
@@ -143,6 +217,10 @@ def run_prediction(home, away, games_played, use_llm, fixture=None):
 def show_source_msg(msg, empty):
     """Show a data-source message. When the cloud LLM quota (HTTP 429 / rate limit) is the
     reason, say so explicitly with what to do (local Ollama / daily reset at 00:00 UTC)."""
+    # Show a data-source message with the right severity.
+    # `empty` = "the caller got no data". Combined with error keywords in the text, that is
+    # enough to distinguish three cases: quota exhausted (a warning with advice), some other
+    # failure (an error), or a normal informative note (a caption).
     is_err = empty and any(k in msg for k in ("HTTP", "error", "key missing", "429", "rate limit", "rate_limit"))
     m_low = msg.lower()
     is_quota = "429" in msg or "rate_limit" in m_low or ("groq" in m_low and "rate limit" in m_low)
@@ -158,14 +236,18 @@ def show_source_msg(msg, empty):
 
 def render_scan_result(r, i):
     """Render one live-scan result (tab2/tab3) and log it to the v2 history."""
+    # Render ONE row of a Safe Matches / Ask scan and log it to the v2 history.
+    # `r` is one result dict from fetch_top_5_safe_matches(); `i` is its 1-based position,
+    # so the user can see the ranking. All the numbers were computed elsewhere - this
+    # function only formats them, which keeps the two tabs visually identical.
     badge = "" if r["verified"] else " 🤖 AI-mode"
     score = f" | FT {r['score']}" if r.get("score") else ""
     ku, kl = kickoff_times(r.get("kickoff") or r["date"])
-    with st.expander(f"#{i} {r['home']} vs {r['away']} — {r['league']} — {r['date']} ({r['status']}){score}", expanded=(i == 1)):
+    with st.expander(f"#{i} {r['home']} vs {r['away']} — {r['league']} — {r['date']} ({r['status']}){score}", expanded=(i == 1)):  # open only the best pick
         st.write(f"**{r['pred']}**")
         st.write(f"{r['status_text']}{badge} | Stake **${r['stake']:.0f}** ({r['stake_label']}) | Verified: {r['verified']} | diff {r['diff']:.1f}")
         st.write(f"📌 Fixture #{r['fixture_id']} — kickoff {ku} UTC / {kl}" + (f" — result {r['result']}" if r.get("result") else ""))
-        tier_names = {0: "verified API", 1: "partial API", 2: "LLM-supplied (AI-mode)", 3: "synthetic (AI-mode)"}
+        tier_names = {0: "verified API", 1: "partial API", 2: "LLM-supplied (AI-mode)", 3: "synthetic (AI-mode)"}  # tier -> words
         st.caption(f"Data: {tier_names.get(r.get('data_tier', 0), '?')} | Home src: {r['home_src']} | Away src: {r['away_src']}")
     log_prediction_v2({
         "fixture_id": r["fixture_id"], "home": r["home"], "away": r["away"], "league": r["league"],
@@ -177,8 +259,15 @@ def render_scan_result(r, i):
     })
 
 
+# ============================================================================
+# TAB 1 - MATCH: pick one match and predict it
+# ============================================================================
+# The selectbox chooses WHERE the fixture comes from. Everything after it is shared:
+# pick the match -> choose how many games to look at -> press Predict.
 with tab1:
     st.subheader("Match prediction")
+    # The four sources below. Today/past/future query the API (or the LLM in lenient mode);
+    # manual entry needs no data source at all, which is why it is also the fallback.
     src = st.selectbox(
         "Match source",
         ["📅 Today's matches", "✍️ Manual entry", "🗓️ Past match (pick a date)", "🔮 Future matches (next N days)"],
@@ -190,6 +279,9 @@ with tab1:
     selected_fixture = None
 
     def manual_inputs(key_suffix):
+        # Two text boxes side by side. `key` must be UNIQUE per widget in Streamlit, hence
+        # the key_suffix: the same boxes appear in several branches of the page, and without
+        # distinct keys Streamlit would complain about duplicate widgets.
         c1, c2 = st.columns(2)
         with c1:
             h = st.text_input("Home Team", value="Newcastle", key=f"home_{key_suffix}")
@@ -197,6 +289,10 @@ with tab1:
             a = st.text_input("Away Team", value="Everton", key=f"away_{key_suffix}")
         return h, a
 
+    # ----- gather the fixture list for the chosen source -----
+    # Each branch fills the same two variables (`matches`, `msg`), so the shared code
+    # below does not care which source produced them. This is the classic "normalise
+    # the output of several sources, then handle it once" pattern.
     if src == "✍️ Manual entry":
         home, away = manual_inputs("manual")
     else:
@@ -206,13 +302,13 @@ with tab1:
             target = today.isoformat()
             matches, msg, fsrc = fetch_day_fixtures(target, api_key=api_key, groq_key=groq_key, mode=mode, n=30)
             # today's matches = ALL unplayed matches of the day, including live ones; exclude finished
-            matches = [m for m in matches if m["status"] in UPCOMING_STATUSES]
+            matches = [m for m in matches if m["status"] in UPCOMING_STATUSES]  # no finished games today
             msg += f" (today {target}, unplayed + live: {len(matches)})"
         elif src == "🗓️ Past match (pick a date)":
             d = st.date_input("Match date", value=today - timedelta(days=1), max_value=today, key="past_date")
             matches, msg, fsrc = fetch_day_fixtures(d.isoformat(), api_key=api_key, groq_key=groq_key, mode=mode, n=30)
             if fsrc == "api":
-                matches = [m for m in matches if m["status"] in FINISHED_STATUSES]
+                matches = [m for m in matches if m["status"] in FINISHED_STATUSES]  # a result is needed
                 msg += f" (finished only: {len(matches)})"
         else:
             days = st.slider("How many days ahead?", 1, 14, 7, key="future_days")
@@ -223,6 +319,8 @@ with tab1:
             else:
                 matches, msg, fsrc = fetch_day_fixtures((today + timedelta(days=days)).isoformat(), api_key=None, groq_key=groq_key, mode=mode, n=30)
                 msg += " (approximate day via LLM)"
+        # Strict mode plus no API key means there is no way to list real matches. Rather
+        # than failing, the page falls back to manual entry (and says so).
         if not api_key and mode == "strict":
             st.warning("API-Football key missing and strict mode is on - using manual entry. Switch to lenient to list matches via the LLM.")
             home, away = manual_inputs("noapi")
@@ -232,6 +330,9 @@ with tab1:
             st.info("No matches found for this selection - try another date/range, or use Manual entry.")
             home, away = manual_inputs("fallback")
         else:
+            # A dict from DISPLAY TEXT to the fixture itself. Streamlit selectboxes show
+            # strings, but the app needs the whole dict afterwards: this mapping gives us
+            # both, and the readable string doubles as the label the user picks.
             labels = {}
             for m in matches:
                 score = f" {m['home_goals']}-{m['away_goals']}" if m.get("home_goals") is not None else ""
@@ -243,15 +344,24 @@ with tab1:
             ku, kl = kickoff_times(m.get("kickoff") or m["date"])
             st.write(f"**Selected: {home} vs {away}** — {m['league']} ({m['country']}) — kickoff {ku} UTC / {kl} — status {m['status']}{score}")
 
-    games_played = st.slider("Games per venue (recent form)", 3, 5, 5)
+    games_played = st.slider("Games per venue (recent form)", 3, 5, 5)  # sample size
     use_llm = st.checkbox("Use LLM (explanations in lenient mode; never statistics in strict mode)", value=True)
+    # Note what this checkbox does NOT do: it never lets the LLM supply statistics in strict
+    # mode, and in lenient mode it only disables the two LLM sources. The engine and the
+    # modes decide what is allowed.
 
-    if st.button("🔮 Predict", width='stretch'):
+    if st.button("🔮 Predict", width='stretch'):  # the whole flow runs on click
         if home and away:
             run_prediction(home.strip(), away.strip(), games_played, use_llm, fixture=selected_fixture)
         else:
             st.warning("Enter or pick both teams first.")
 
+# ============================================================================
+# TAB 2 - SAFE MATCHES: scan a day and rank the picks
+# ============================================================================
+# One function call does the whole scan (fetch_top_5_safe_matches); this tab is mostly
+# input widgets plus rendering. If nothing is available, a clearly-labelled SAMPLE list is
+# shown instead of an empty page.
 with tab2:
     st.subheader("Safe matches - scan the day (up to 10)")
     c1, c2 = st.columns(2)
@@ -260,13 +370,17 @@ with tab2:
     with c2:
         max_scan = st.slider("Matches to scan", 5, 15, 10, key="bulk_scan")
     st.caption("Matches of that day that are not finished (today/future) are scanned; ranked by data quality first (verified API > partial API > LLM > synthetic = lowest hallucination probability), then by safety.")
+    # `width='stretch'` makes the button fill the column width (newer Streamlit API).
     if st.button("🔍 Fetch safe matches", width='stretch'):
         with st.spinner(f"Scanning up to {max_scan} matches of {d.isoformat()} and predicting each..."):
             top, msg = fetch_top_5_safe_matches(api_key=api_key, groq_key=groq_key, date_str=d.isoformat(), games_played=5, mode=mode,
                                                use_llm=use_llm, bankroll=bankroll, top_n=10, max_scan=max_scan)
-        show_source_msg(msg, not top)
+        show_source_msg(msg, not top)  # explain the source/limits
         if not top:
             st.warning("No matches could be predicted for that day. Showing sample matches below (labelled; estimates are AI-mode in lenient, FLAGGED in strict).")
+            # Fallback path: when the scan returns nothing usable, run the same
+            # fetch -> predict -> render steps by hand over the demo list. `_` is a
+            # throw-away variable name for the tuple slots this loop does not need.
             for h, a in DEMO_MATCHES:
                 with st.spinner(f"Sample: {h} vs {a}..."):
                     hf, hsn, hs_src, _, _ = fetch_team_data(h, "home", 5, use_llm=use_llm, mode=mode)
@@ -278,25 +392,36 @@ with tab2:
                     else:
                         st.write(f"SAMPLE **{h} vs {a}** | no genuine data ({hs_src} | {aw_src})")
         else:
-            for i, r in enumerate(top, 1):
-                render_scan_result(r, i)
+            for i, r in enumerate(top, 1):  # enumerate(..., 1) numbers from 1
+                render_scan_result(r, i)  # one expander per pick
 
+# ============================================================================
+# TAB 3 - ASK: natural language
+# ============================================================================
+# The user's text is parsed in two steps, and the ORDER matters:
+#   1. parse_match_query  -> two team names? Then predict that match.
+#   2. parse_day_query    -> a day? Then: does the text also ask for predictions
+#      (wants_prediction)? If yes, run a scan for `parse_count` matches; if no, just list
+#      that day's fixtures.
+# This is why "Arsenal vs Chelsea" and "top 5 games tomorrow" behave differently.
 with tab3:
     st.subheader("Ask in natural language")
     query = st.text_input("Ask: 'Newcastle vs Everton' | 'predict Arsenal vs Chelsea?' | \"today's matches\" | 'predict any 3 matches on 2026-11-05' | 'top 5 games tomorrow'", key="dyn")
     if st.button("Ask", width='stretch') and query:
-        parsed = parse_match_query(query, known_teams=list(load_team_cache().keys()))
+        parsed = parse_match_query(query, known_teams=list(load_team_cache().keys()))  # strategy 1 + 2
         if parsed:
             h, a = parsed
             st.caption(f"Match: **{h}** (home) vs **{a}** (away)")
-            run_prediction(h, a, 5, use_llm=True, fixture=None)
+            run_prediction(h, a, 5, use_llm=True, fixture=None)  # no fixture -> unbound pick
         else:
             day = parse_day_query(query)
             if not day:
                 st.info("Couldn't find two teams or a day in that - try 'Newcastle vs Everton', \"today's matches\" or 'predict any 3 matches tomorrow'.")
+            # A day was found AND the text asks for predictions: actually run them. The
+            # count is clamped inside parse_count, so max_scan can never explode.
             elif wants_prediction(query):
                 # day + prediction intent -> RUN predictions for the top N matches of that day
-                n = parse_count(query, default=3)
+                n = parse_count(query, default=3)  # 'any 3 matches' -> 3
                 with st.spinner(f"Predicting the top {n} matches of {day}..."):
                     top, msg = fetch_top_5_safe_matches(api_key=api_key, groq_key=groq_key, date_str=day, top_n=n, max_scan=max(10, n), mode=mode, use_llm=use_llm, bankroll=bankroll)
                 show_source_msg(msg, not top)
@@ -307,6 +432,8 @@ with tab3:
                         render_scan_result(r, i)
             else:
                 matches, msg, fsrc = fetch_day_fixtures(day, api_key=api_key, groq_key=groq_key, mode=mode, n=25)
+            # Otherwise: just LIST that day's fixtures (no predictions). This is the cheap
+            # path - one fixture request instead of one data fetch per team per match.
                 show_source_msg(f"{msg} — {day}" if matches else msg, not matches)
                 if matches:
                     for m in matches[:25]:
@@ -316,8 +443,17 @@ with tab3:
                 else:
                     st.info("No matches found for that day.")
 
+# ============================================================================
+# TAB 4 - BACKTEST: measure real accuracy on a past date
+# ============================================================================
+# The honest-accuracy feature. For each finished match of the date it fetches form data
+# AS OF that match's kickoff (`before=as_of`), predicts, then compares the pick with the
+# actual result. Because no data after kickoff is used, the score it reports is a genuine
+# out-of-sample measure instead of hindsight.
 with tab4:
     st.subheader("Backtest a past date")
+    # The invisible `\` marks in the string are just a Python way of writing "the text
+    # continues below". The backticks around `as_of` are Markdown for inline code.
     st.caption("Predicts matches of a past date using ONLY data available before each kickoff (`as_of` - no future-data leakage), then scores the pick against the actual result. Runs in the selected mode: strict uses genuine API data; lenient also works when the API is down (LLM/synthetic as-of data, marked AI-mode).")
     d = st.date_input("Backtest date", value=lagos_today() - timedelta(days=1), key="bt_date")
     maxn = st.slider("Max matches to test", 3, 20, 10, key="bt_max")
@@ -327,9 +463,9 @@ with tab4:
         else:
             with st.spinner(f"Backtesting {d.isoformat()} ({mode} mode)..."):
                 matches, msg, fsrc = fetch_day_fixtures(d.isoformat(), api_key=api_key, groq_key=groq_key, mode=mode, n=maxn)
-                finished = [m for m in matches if m["status"] in FINISHED_STATUSES][:maxn] if fsrc == "api" else matches[:maxn]
+                finished = [m for m in matches if m["status"] in FINISHED_STATUSES][:maxn] if fsrc == "api" else matches[:maxn]  # API: finished only
             st.caption(f"{msg} — {len(finished)} matches tested")
-            total = correct = skipped = 0
+            total = correct = skipped = 0  # the three counters
             for m in finished:
                 as_of = m.get("kickoff") or m["date"]
                 hf, hsn, hs_, _, _ = fetch_team_data(m["home"], "home", 5, use_llm=use_llm, mode=mode, before=as_of)
@@ -344,9 +480,9 @@ with tab4:
                 pred, status, diff, _, unv = predict_v4_3(hf, af, m["home"], m["away"], bankroll, lenient=lenient,
                                                          home_season=hsn, away_season=asn)
                 pick = pick_from_pred(pred, m["home"], m["away"])
-                decided = "AVOID" not in status and "FLAGGED" not in status
-                ok = (pick == actual) if (decided and actual != "?") else None
-                total += 1 if decided else 0
+                decided = "AVOID" not in status and "FLAGGED" not in status  # did the model commit?
+                ok = (pick == actual) if (decided and actual != "?") else None  # None = not scored
+                total += 1 if decided else 0  # only committed picks count
                 correct += 1 if ok else 0
                 log_prediction_v2({
                     "fixture_id": m.get("fixture_id"), "home": m["home"], "away": m["away"], "league": m["league"],
@@ -357,14 +493,22 @@ with tab4:
                     "is_unverified": unv, "diff": diff, "result": actual,
                     "home_snapshot": json.dumps(hf)[:3500], "away_snapshot": json.dumps(af)[:3500],
                 })
-                mark = "✅" if ok else ("❌" if ok is not None else "—")
+                mark = "✅" if ok else ("❌" if ok is not None else "—")  # note: None is not False
                 score_disp = f"{hg_}-{ag_}" if hg_ is not None else "?"
                 st.write(f"{mark} **{m['home']} vs {m['away']}** {score_disp} ({m['league']}) | pick **{pick}** | actual **{actual}** | {status.split('|')[0].strip()} | verified={not unv}")
+            # Accuracy is correct/total over DECIDED picks only - AVOID rows are excluded
+            # rather than counted as wrong, which is the fair way to score a model that
+            # is allowed to say "no bet".
             if total:
                 st.success(f"Backtest accuracy on decided predictions: **{correct}/{total} = {100 * correct / total:.0f}%** ({skipped} skipped for no data)")
             else:
                 st.warning("No decided predictions (all AVOID / no genuine data) - that is the strict-mode guarantee.")
 
+# ============================================================================
+# TAB 5 - AUDIT: the methodology, in plain words
+# ============================================================================
+# Static Markdown only - no computation. It is the page you read to decide whether to trust
+# the rest of the app, so it deliberately repeats the promises the code enforces.
 with tab5:
     st.subheader("Audit - how predictions are made")
     st.markdown("""
@@ -384,6 +528,12 @@ with tab5:
     **Where the data comes from:** "today" is the current date in Lagos time (API dates are UTC); today's list = all unplayed + live matches of that day, finished excluded. Safe matches scans up to 10 matches of the chosen day (auto-widens +2 days if the API day is genuinely empty) and ranks by data quality first (verified API > partial API > LLM > synthetic), then by safety. The Ask tab understands day queries ('today's matches', 'predict any 3 matches on 2026-11-05', 'top 5 games tomorrow') and runs predictions for that day's top matches. Fixture responses are cached 5 min to protect the API quota. API errors/quota are reported explicitly instead of showing "no fixtures".
     """)
 
+# ============================================================================
+# TAB 6 - LOGS: the audit trail
+# ============================================================================
+# Two columns of history (flagged rows, predictions) plus two action buttons. Note the
+# `pandas` import inside each block: it is only needed here, so importing it lazily keeps
+# app startup faster for users who never open this tab.
 with tab6:
     st.subheader("Logs")
     col1, col2 = st.columns(2)
@@ -391,7 +541,7 @@ with tab6:
         if FLAGGED_LOG.exists():
             try:
                 import pandas as pd
-                df = pd.read_csv(FLAGGED_LOG)
+                df = pd.read_csv(FLAGGED_LOG)  # CSV -> DataFrame
                 st.write(f"**{len(df)} flagged:**")
                 st.dataframe(df.tail(20), width='stretch')
                 st.download_button("Download flagged_matches.csv", df.to_csv(index=False), "flagged_matches.csv", "text/csv")
@@ -403,9 +553,9 @@ with tab6:
         if PREDICTION_LOG_V2.exists():
             try:
                 import pandas as pd
-                df2 = pd.read_csv(PREDICTION_LOG_V2)
+                df2 = pd.read_csv(PREDICTION_LOG_V2)  # CSV -> DataFrame
                 st.write(f"**{len(df2)} predictions:**")
-                show = df2.drop(columns=[c for c in ("home_snapshot", "away_snapshot") if c in df2.columns])
+                show = df2.drop(columns=[c for c in ("home_snapshot", "away_snapshot") if c in df2.columns])  # hide big JSON blobs
                 st.dataframe(show.tail(20), width='stretch')
                 st.download_button("Download prediction_history_v2.csv", df2.to_csv(index=False), "prediction_history_v2.csv", "text/csv")
             except Exception as e:
@@ -416,6 +566,11 @@ with tab6:
             st.info("No predictions logged yet")
     c1, c2 = st.columns(2)
     with c1:
+        # These two buttons change files, not just the screen:
+        #   * Update -> fetch finished fixtures and fill the "result" column
+        #   * Clear  -> delete the three CSVs
+        # `st.rerun()` restarts the script so the tables above show the new state;
+        # without it the page would display stale data until the next click.
         if st.button("🔄 Update results from API (fill H/D/A for finished fixtures)"):
             n, mmsg = update_results_in_log(api_key)
             st.info(mmsg)
@@ -424,9 +579,9 @@ with tab6:
     with c2:
         if st.button("Clear Logs"):
             try:
-                for p in (FLAGGED_LOG, PREDICTION_LOG, PREDICTION_LOG_V2):
+                for p in (FLAGGED_LOG, PREDICTION_LOG, PREDICTION_LOG_V2):  # all three logs
                     if p.exists():
-                        p.unlink()
+                        p.unlink()  # Path.unlink() deletes the file
                 st.success("Logs cleared")
                 st.rerun()
             except Exception as e:

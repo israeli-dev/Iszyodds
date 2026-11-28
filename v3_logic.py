@@ -1,10 +1,61 @@
+"""
+v3_logic.py - the "brain" of Iszyodds: turns raw match statistics into a prediction.
+=====================================================================================
+
+WHAT THIS FILE DOES (in one paragraph)
+--------------------------------------
+The app fetches a team's recent results (see data_fetcher_v4_3_2.py). This file takes
+those results ("games") and answers three questions:
+
+    1. Which side looks stronger?          ->  a single number called `diff`
+    2. How confident are we?               ->  a `status` string (SURE / Double / LEAN / AVOID)
+    3. How much money should we stake?      ->  calculate_bankroll_stake_v4_3()
+
+It also contains small text helpers that understand what the user typed in the
+"Ask" tab, for example "predict Arsenal vs Chelsea?" or "top 5 games tomorrow".
+
+HOW TO READ THIS FILE
+---------------------
+Read it top to bottom. Functions are grouped in the order the app uses them:
+
+    1. MODEL_VERSION + text parsing helpers   (parse_match_query, parse_day_query, ...)
+    2. Safety checks                          (form collapse, volatility, possession trap)
+    3. Averaging                              (_avg_stats)
+    4. The engine itself                      (predict_v4_3)  <- the heart
+    5. Stake sizing                           (calculate_bankroll_stake_v4_3)
+
+GLOSSARY OF FOOTBALL/STATS TERMS USED BELOW
+-------------------------------------------
+* form game      = one recent finished match of a team.
+* venue-specific = "home" games and "away" games are kept apart. A team's HOME form is
+                   judged only on games it played at home; its AWAY form only on away games.
+                   This is central to the model (it never mixes the two).
+* diff           = the final "edge" number, computed by predict_v4_3. Positive means the
+                   HOME team is favoured, negative means the AWAY team is favoured, and
+                   values near 0 mean "no clear edge". Larger |diff| = more confidence.
+* xG             = "expected goals", an estimate of how many goals a team *should* have
+                   scored based on chance quality. goals > xG = lucky/over-performing.
+* SOT            = "shots on target".
+* Elo            = a rating number for a team's strength (like chess ratings).
+                   Here it is the *opponent's* Elo, used to judge how hard the games were.
+* rest_days      = days between a team's last match and the next one (fatigue signal).
+* lenient mode   = "AI-mode": the app is allowed to use estimated (LLM/synthetic) data.
+                   It never blocks a prediction; it downgrades it instead.
+* strict mode    = default: only genuinely verified API data is trusted. If data is
+                   missing, the app refuses to predict (FLAGGED / AVOID, 0% stake).
+"""
+
 import math
 import re
 from datetime import datetime, timedelta
 
+# The version string is shown in the UI and stored in every logged prediction, so you can
+# tell which model produced a historical row. Bump it whenever the engine changes.
 MODEL_VERSION = "v4.4.0"
 
-# Words that are not part of a team name when parsing natural-language requests
+# Words that are not part of a team name when parsing natural-language requests.
+# Example: for "predict Arsenal vs Chelsea today", a naive split on "vs" gives
+# "predict Arsenal" and "Chelsea today". These filler words are removed from each side.
 _FILLER_WORDS = {
     "predict", "prediction", "predicting", "bet", "betting", "match", "game", "games",
     "today", "tomorrow", "yesterday", "tonight", "please", "the", "a", "an", "on", "in",
@@ -14,11 +65,20 @@ _FILLER_WORDS = {
     "should", "i", "my", "think", "feel", "between", "of", "to", "and", "or", "score",
 }
 
+
 def _clean_team_name(s):
-    """Strip punctuation and filler words from one side of a 'X vs Y' split."""
+    """Strip punctuation and filler words from one side of a 'X vs Y' split.
+
+    Example:  "predict Arsenal?  "  ->  "Arsenal"
+    Returns None when nothing is left (so the caller knows the parse failed).
+    """
+    # Remove surrounding whitespace and any trailing "?" ".", "!" etc. (team names never
+    # contain these), then drop every word found in _FILLER_WORDS and rebuild the name.
     s = (s or "").strip().strip("?.!,:;\"'()")
     words = [w for w in s.split() if w.lower().strip("?.!,:;\"'()") not in _FILLER_WORDS]
+    # `" ".join(...) or None` -> an empty result becomes None instead of an empty string.
     return " ".join(words).strip() or None
+
 
 def parse_match_query(query, known_teams=None):
     """Extract (home, away) from a natural-language request.
@@ -31,57 +91,88 @@ def parse_match_query(query, known_teams=None):
     q = (query or "").strip()
     if not q:
         return None
-    # 1) scan for two known team names, in order of appearance (most robust)
+
+    # --- Strategy 1 (most robust): look for two KNOWN team names, in order of appearance ---
+    # We only try this when the caller passes its team cache/list, because a known list lets
+    # us match exact names ("Real Madrid") instead of guessing where the name ends.
     if known_teams:
-        low = q.lower()
+        low = q.lower()  # case-insensitive search
         hits = []
+        # Sort longest-first so "Manchester United" is matched before a shorter name that
+        # happens to be contained inside it. set(...) removes duplicates first.
         for t in sorted(set(known_teams), key=len, reverse=True):
+            # \b-style boundaries done manually: the characters around the name must not be
+            # letters/digits, so "Inter" does not match inside "Intercity".
             m = re.search(r"(?<![a-z0-9])" + re.escape(t.lower()) + r"(?![a-z0-9])", low)
             if m:
-                hits.append((m.start(), t))
-        hits.sort(key=lambda x: x[0])
+                hits.append((m.start(), t))  # remember WHERE it was found
+        hits.sort(key=lambda x: x[0])        # put them in the order they appear in the text
         if len(hits) >= 2:
+            # First name mentioned = home team (a convention of this app), second = away.
             return hits[0][1], hits[1][1]
-    # 2) fallback: 'X vs Y' / 'X versus Y' / 'X against Y' split with filler cleanup
+
+    # --- Strategy 2 (fallback): split on vs / v / versus / against, then clean each side ---
+    # (.+?)\s+(?:vs\.?|v\.?|versus|against)\s+(.+)   means:
+    #   anything, a space, one of the connectors, a space, the rest.
     m = re.search(r"(.+?)\s+(?:vs\.?|v\.?|versus|against)\s+(.+)", q, re.IGNORECASE)
     if m:
         home, away = _clean_team_name(m.group(1)), _clean_team_name(m.group(2))
-        if home and away:
+        if home and away:      # both sides must survive the cleanup
             return home, away
-    return None
+    return None                # we could not find two teams
+
 
 def parse_day_query(query):
     """Return an ISO date string if the query asks about a specific day, else None.
     Handles 'today', 'tonight', 'tomorrow', 'yesterday' and explicit YYYY-MM-DD."""
     q = (query or "").lower()
     today = datetime.now().date()
+    # Simple keyword checks. Note: the order matters - a query containing "tomorrow"
+    # but not "today" is checked after "today", which is fine because the words differ.
     if "today" in q or "tonight" in q or "now" in q:
-        return today.isoformat()
+        return today.isoformat()                       # e.g. "2026-11-28"
     if "tomorrow" in q:
-        return (today + timedelta(days=1)).isoformat()
+        return (today + timedelta(days=1)).isoformat()  # add one day
     if "yesterday" in q:
-        return (today - timedelta(days=1)).isoformat()
+        return (today - timedelta(days=1)).isoformat()  # subtract one day
+    # Explicit date written by the user, e.g. "matches on 2026-11-05".
     m = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", q)
     if m:
         return m.group(1)
     return None
 
+
 def parse_count(query, default=3):
     """Extract how many matches the user wants predicted: 'any 3 matches', 'top 5 games', etc."""
+    # \b(\d{1,2})\s*(?:matches?|games?|...) matches a 1-2 digit number followed by one of
+    # those nouns. The `s?` makes it accept both singular and plural.
     m = re.search(r"\b(\d{1,2})\s*(?:matches?|games?|fixtures?|picks?|bets?)", (query or "").lower())
     if m:
+        # Clamp to a sane range, 1..20, so nobody can ask the app to predict 99 matches and
+        # burn through the whole API quota.
         return max(1, min(20, int(m.group(1))))
     return default
+
 
 def wants_prediction(query):
     """True if the query asks for predictions/forecasts rather than just a fixture list."""
     q = (query or "").lower()
+    # Either the user named a number of games ("3 matches") ...
     return bool(re.search(r"\b\d{1,2}\s*(?:matches?|games?|fixtures?)", q)) or any(
+        # ... or used one of these intent keywords.
         k in q for k in ("predict", "forecast", "safest", "best", "top", "bet", "who will win", "winner"))
 
+
 def pick_from_pred(pred, home_team, away_team):
-    """Derive the picked side ('H' / 'D' / 'A') from a prediction string (used by backtests)."""
+    """Derive the picked side ('H' / 'D' / 'A') from a prediction string (used by backtests).
+
+    The engine returns a human-readable sentence, so the backtest needs to turn that
+    sentence back into a machine-checkable pick (Home win / Draw / Away win).
+    """
     p = pred or ""
+
+    # Pattern used by the engine: "FINAL: <Team> WIN SURE ..." or "FINAL: <Team> WIN - Double..."
+    # We capture the team name between "FINAL:" and "WIN"/"slight lean".
     m = re.search(r"FINAL:\s*(.+?)\s+(?:WIN|slight lean)", p, re.IGNORECASE)
     if m:
         team = m.group(1).strip().lower()
@@ -89,8 +180,12 @@ def pick_from_pred(pred, home_team, away_team):
             return "H"
         if team == away_team.lower():
             return "A"
+
+    # No team extracted: a "DRAW" mention is treated as a draw pick.
     if "DRAW" in p.upper():
         return "D"
+
+    # Last resort: whichever team name appears first in the text is the pick.
     hi = p.lower().find(home_team.lower())
     ai = p.lower().find(away_team.lower())
     if hi != -1 and (ai == -1 or hi < ai):
@@ -99,44 +194,81 @@ def pick_from_pred(pred, home_team, away_team):
         return "A"
     return "D"
 
+
 def blend_stats_early(season_stats, last5_stats, n_games):
-    """80/20 blend + form weight (kept for compatibility)."""
+    """80/20 blend + form weight (kept for compatibility).
+
+    For every statistic key, take 80% of the season average and 20% of the recent
+    (last-5) average. This is the model's core idea: season form is the stable baseline,
+    recent form is a nudge. NOTE: the live engine blends inside predict_v4_3; this
+    helper is kept so older imports keep working.
+    """
     blended = {}
     for k in season_stats:
         blended[k] = season_stats.get(k, 0) * 0.8 + last5_stats.get(k, 0) * 0.2
     return blended
 
+
 def calculate_form_collapse(games):
-    """If 0 goals in 2 of last 3 -> collapse"""
+    """If 0 goals in 2 of last 3 -> collapse.
+
+    A team that failed to score in two of its last three games is in bad shape,
+    so strict mode refuses to back it and lenient mode applies a penalty.
+    `games[-3:]` = the last three items of the list (Python negative slicing).
+    """
     if len(games) < 3:
-        return False
+        return False  # not enough evidence to call it a collapse
+    # Count how many of those three games ended with 0 goals. .get(...,0) avoids a KeyError
+    # when a game dict has no "goals" key.
     zero_goals = sum(1 for g in games[-3:] if g.get("goals", 0) == 0)
     return zero_goals >= 2
 
+
 def calculate_volatility_penalty(games):
-    """If std >1.5 -> volatile"""
+    """If std >1.5 -> volatile.
+
+    Returns the standard deviation ("spread") of goals scored. High spread means the
+    team is unpredictable (sometimes 3 goals, sometimes 0), which is risky to bet on.
+    Standard deviation = square root of the average squared distance from the mean.
+    """
+    # Only use games where goals are actually known (not None) - never guess a value.
     goals = [g.get("goals", 0) for g in games if g.get("goals") is not None]
     if len(goals) < 3:
-        return 0
+        return 0                     # too few samples: no penalty
     mean = sum(goals) / len(goals)
-    var = sum((x - mean) ** 2 for x in goals) / len(goals)
-    return math.sqrt(var)
+    var = sum((x - mean) ** 2 for x in goals) / len(goals)   # variance
+    return math.sqrt(var)                                    # -> standard deviation
+
 
 def calculate_possession_trap(poss, shots):
-    """60%+ poss + <12 shots = trap"""
+    """60%+ poss + <12 shots = trap.
+
+    A "possession trap" is a team that dominates the ball but creates few chances: the
+    possession number looks impressive, yet the team is not actually dangerous. Backing
+    such a favourite is a classic betting mistake.
+    """
     if poss is None or shots is None:
-        return False
+        return False  # we do not know -> do not accuse anyone
     return poss >= 60 and shots < 12
 
+
 def _avg_stats(games):
-    """Average of each stat, IGNORING missing (None) values - never fabricates."""
+    """Average of each stat, IGNORING missing (None) values - never fabricates.
+
+    Why this matters: the API sometimes does not return a field (e.g. expected goals for
+    lower leagues). Treating a missing value as 0 would silently distort the average, so
+    we simply skip it and average over whatever real values exist. If a field has no
+    values at all, it is omitted from the result and later reads fall back to 0 via
+    `.get(key, 0)` at the point of use.
+    """
     keys = ["shots", "sot", "goals", "xg", "poss", "opponent_elo", "rest_days"]
     out = {}
     for k in keys:
-        vals = [g[k] for g in games if g.get(k) is not None]
+        vals = [g[k] for g in games if g.get(k) is not None]  # only real values
         if vals:
-            out[k] = sum(vals) / len(vals)
+            out[k] = sum(vals) / len(vals)                    # mean of the real values
     return out
+
 
 def predict_v4_3(home_games, away_games, home_team, away_team, bankroll=1000, lenient=False,
                  home_season=None, away_season=None):
@@ -152,20 +284,45 @@ def predict_v4_3(home_games, away_games, home_team, away_team, bankroll=1000, le
     - lenient=True: never returns FLAGGED/AVOID - safety checks become diff penalties +
       notes and the no-edge branch becomes a small 'lean' prediction. Estimates are
       always labelled AI-mode (never presented as verified).
+
+    ARGUMENTS
+        home_games / away_games : lists of game dicts for the home and away team.
+                                  Each dict has keys like shots, sot, goals, xg, poss,
+                                  opponent_elo, rest_days and "source".
+        home_team / away_team   : names, used only for the human-readable text.
+        bankroll                : total money; only affects the stake elsewhere, not diff.
+        lenient                 : see above (AI-mode).
+        home_season/away_season : optional longer samples (last 15 venue games).
+
+    RETURNS a 5-tuple:
+        (prediction_text, status_text, diff, diff_enhanced, is_unverified)
+        diff_enhanced is currently the same number as diff (kept for API compatibility).
     """
-    notes = []
+    notes = []  # human-readable warnings appended to the status string at the end
+
+    # ---------- Guard: we need at least some games on both sides ----------
     if not home_games or not away_games:
         if lenient:
+            # Lenient mode never blocks. Replace the missing side with a neutral "average
+            # team" template so the maths can still run. It is explicitly marked as
+            # synthetic so the result can never be shown as verified.
             default_game = {"shots": 13, "sot": 4, "goals": 1, "xg": 1.2, "poss": 52,
                             "opponent_elo": 1600, "rest_days": 4, "source": "synthetic-fallback",
                             "missing_fields": ["shots", "sot", "goals", "xg", "poss"]}
+            # `home_games or [...]`: keep real games if present, else use 5 copies of the
+            # template. dict(...) makes a fresh copy per game so they can be mutated safely.
             home_games = home_games or [dict(default_game) for _ in range(5)]
             away_games = away_games or [dict(default_game) for _ in range(5)]
             notes.append("missing side replaced with neutral defaults")
         else:
+            # Strict mode: no genuine data = no prediction. 0 stake. This is the app's
+            # headline promise ("no genuine data, no prediction").
             return "FLAGGED - INADEQUATE DATA - AVOID", "🔴 FLAGGED - INADEQUATE - 0% Stake", 0, 0, False
 
-    # Form collapse (lenient: penalty + note instead of AVOID)
+    # ---------- Safety check 1: form collapse ----------
+    # In strict mode a collapse is a hard stop (AVOID). In lenient mode we soften it into
+    # a penalty on `diff`. Note the sign: a collapse hurts the home side (-2.0) but is
+    # actually good news for the away side (+2.0).
     form_penalty = 0.0
     if calculate_form_collapse(home_games):
         if lenient:
@@ -180,32 +337,39 @@ def predict_v4_3(home_games, away_games, home_team, away_team, bankroll=1000, le
         else:
             return f"FLAGGED - {away_team} Form Collapse (0 goals in 2 of last 3) - AVOID", "🔴 AVOID - Form Collapse - 0%", 0, 0, False
 
-    # Averages (missing fields ignored) + genuine 80/20 season/form blend when available
-    hs = _avg_stats(home_games)
-    aw = _avg_stats(away_games)
+    # ---------- Averages (missing fields ignored) + genuine 80/20 season/form blend ----------
+    hs = _avg_stats(home_games)   # home-side averages from recent venue games
+    aw = _avg_stats(away_games)   # away-side averages
     if home_season:
+        # Blend per statistic: 80% season average + 20% recent average.
+        # set(hs) | set(ss) = every key present in either dict (union), so a stat that only
+        # exists in one of the two samples still gets a blended value.
         ss = _avg_stats(home_season)
         hs = {k: 0.8 * ss.get(k, hs.get(k, 0)) + 0.2 * hs.get(k, 0) for k in set(hs) | set(ss)}
     if away_season:
         ss = _avg_stats(away_season)
         aw = {k: 0.8 * ss.get(k, aw.get(k, 0)) + 0.2 * aw.get(k, 0) for k in set(aw) | set(ss)}
 
-    # Make missing API fields visible (data integrity) - only for real API data;
-    # hallucinated/synthetic estimates are already covered by the AI-mode label
+    # ---------- Make missing API fields visible (data integrity) ----------
+    # Only for real API data; hallucinated/synthetic estimates are already covered by the
+    # AI-mode label. The set comprehension collects every field the API failed to return
+    # for any game, so the user can see exactly what was missing.
     missing = sorted({f for g in (home_games + away_games)
                       if str(g.get("source", "")).startswith("api-football")
                       for f in (g.get("missing_fields") or [])})
     if missing:
         notes.append("missing API fields: " + ", ".join(missing))
 
-    # Volatility penalty
+    # ---------- Safety check 2: volatility ----------
+    # Unpredictable goal output (std > 1.5) costs a flat 1.0 of confidence.
     volatility_penalty = 0
     if calculate_volatility_penalty(home_games) > 1.5 or calculate_volatility_penalty(away_games) > 1.5:
         volatility_penalty = 1.0
         if lenient:
             notes.append("high goal volatility")
 
-    # Possession trap (only when poss & shots are actually known)
+    # ---------- Safety check 3: possession trap (home side only) ----------
+    # Only runs when both poss & shots are actually known - we never punish unknown data.
     poss_penalty = 0.0
     if calculate_possession_trap(hs.get("poss"), hs.get("shots")):
         if lenient:
@@ -214,32 +378,53 @@ def predict_v4_3(home_games, away_games, home_team, away_team, bankroll=1000, le
         else:
             return f"FLAGGED - {home_team} Possession Trap ({hs['poss']:.0f}% poss, {hs['shots']:.0f} shots) - AVOID", "🔴 AVOID - Possession Trap - 0%", 0, 0, False
 
-    # Base diff: goals + xG + SOT weighting (missing keys contribute 0)
+    # ---------- The core number: base_diff ----------
+    # Compare the two teams' averages, weighting each stat by how predictive it is:
+    #   goals   x 2.0  <- the most direct signal
+    #   xG      x 1.5  <- underlying quality of chances
+    #   SOT     x 0.3  <- small nudge for shot accuracy
+    # Missing keys contribute 0 thanks to .get(key, 0), so `diff` still works on thinner data.
     base_diff = ((hs.get("goals", 0) - aw.get("goals", 0)) * 2.0
                  + (hs.get("xg", 0) - aw.get("xg", 0)) * 1.5
                  + (hs.get("sot", 0) - aw.get("sot", 0)) * 0.3)
 
-    # Opponent-adjusted Elo (+9%)
+    # ---------- Opponent strength adjustment (+9% weight) ----------
+    # Beating strong opponents means more than beating weak ones. We look at the average
+    # Elo of the OPPONENTS each side faced: a higher number means harder fixtures.
+    # Dividing by 100 converts Elo points into a small coefficient.
     elo_diff = ((hs.get("opponent_elo", 1500) - aw.get("opponent_elo", 1500)) / 100.0) * 0.09
 
-    # Rest days + travel (+5%)
+    # ---------- Rest days / travel (+5% weight) ----------
+    # More rest than the opponent is a small advantage (freshness). One day = 0.05.
     rest_diff = (hs.get("rest_days", 4) - aw.get("rest_days", 4)) * 0.05
 
-    # Home bonus residual 1.5 (crowd/ref/travel +0.30 goals)
+    # ---------- Home advantage ----------
+    # A constant bonus for the home side, roughly worth +0.30 goals (crowd, referee
+    # tendencies, no travel). It is added AFTER the differences above.
     home_bonus = 1.5
 
+    # Combine everything into the final edge. Positive = home favoured.
     diff = base_diff - elo_diff + rest_diff + home_bonus - volatility_penalty + form_penalty + poss_penalty
 
-    # xG overperformance penalty (+7%) - only when xG is known on that side
+    # ---------- xG overperformance penalty (+7%) ----------
+    # If a team scored much more than its xG (more than one extra goal on average), its
+    # goal numbers are probably flattered by luck and likely to fall back to earth: shave
+    # 0.7 off home side's edge, or add 0.7 when it is the away side that got lucky.
+    # Guarded with `in` checks so we only apply it when xG is genuinely known.
     if "xg" in hs and "goals" in hs and hs["goals"] > hs["xg"] + 1.0:
         diff -= 0.7
     if "xg" in aw and "goals" in aw and aw["goals"] > aw["xg"] + 1.0:
         diff += 0.7
 
-    # Only fully-verified API-Football data counts as verified; everything else (LLM, hallucinated, synthetic, partial) is AI-mode
+    # ---------- Verified or not? ----------
+    # Only fully-verified API-Football data counts as verified; everything else (LLM,
+    # hallucinated, synthetic, partial) is AI-mode. `any(... for g in ...)` is True if
+    # even ONE game is not sourced 'api-football-verified'.
     is_unverified = any(g.get("source") != "api-football-verified" for g in (home_games + away_games))
 
-    # Threshold 5.0 for SURE
+    # ---------- Turn the number into a decision ----------
+    # The thresholds are the model's confidence bands. |diff| >= 5 is a strong (SURE)
+    # edge, >= 3 is a moderate (Double Chance) edge, otherwise no edge.
     if diff >= 5.0:
         pred = f"FINAL: {home_team} WIN SURE - SURE BET {MODEL_VERSION} (diff {diff:.1f})"
         status = "🟢 SURE - 2% Bankroll"
@@ -253,21 +438,40 @@ def predict_v4_3(home_games, away_games, home_team, away_team, bankroll=1000, le
         pred = f"FINAL: {away_team} WIN - Double Chance (diff {diff:.1f})"
         status = "🟡 Double - 1% Bankroll"
     elif lenient:
+        # No clear edge, but lenient mode is not allowed to say AVOID: give a weak "lean"
+        # towards whoever is slightly ahead and cap the stake at 0.5%.
         lean = home_team if diff >= 0 else away_team
         pred = f"FINAL: {lean} slight lean / DRAW risk (diff {diff:.1f}) - LENIENT MODE"
         status = "🟡 LEAN - 0.5% max" + (" (AI-mode)" if is_unverified else " (verified, weak edge)")
     else:
+        # Strict mode: no edge = no bet. This is what protects the bankroll.
         pred = f"FINAL: DRAW or AVOID - No edge (diff {diff:.1f})"
         status = "🔴 AVOID - 0% Stake"
 
+    # A SURE pick built on estimated data must never advertise the full 2% stake:
+    # rewrite it to 0.5% and say why, in the same string the UI displays.
     if is_unverified and "SURE" in status:
         status = status.replace("2%", "0.5% - AI-mode (estimates never shown as verified)")
+    # Attach every note collected above so nothing is hidden from the user.
     if notes:
         status = status + " | ⚠️ " + "; ".join(notes)
 
+    # diff is returned twice (the second slot is the "enhanced" diff used by the UI/logs).
     return pred, status, diff, diff, is_unverified
 
+
 def calculate_bankroll_stake_v4_3(status, bankroll):
+    """Convert a status string into (stake_amount, stake_label).
+
+    The status string is the single source of truth for risk, so we simply look for the
+    percentage marker inside it:
+        0%      -> no bet (FLAGGED / AVOID)
+        0.5%    -> AI-mode maximum (estimated data)
+        1%      -> Double Chance pick
+        2%      -> fully verified SURE pick
+    Returns a tuple: (money to stake, short label for the UI).
+    """
+    # No bet cases come first: FLAGGED, AVOID, or any explicit "0%".
     if "FLAGGED" in status or "AVOID" in status or "0%" in status:
         return 0, "0% - AVOID"
     if "0.5%" in status:
@@ -276,4 +480,5 @@ def calculate_bankroll_stake_v4_3(status, bankroll):
         return bankroll * 0.01, "1% - Double"
     if "2%" in status:
         return bankroll * 0.02, "2% - SURE VERIFIED"
+    # Unknown status: be safe and stake nothing.
     return 0, "0%"
