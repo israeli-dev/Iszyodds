@@ -2,6 +2,21 @@
 
 Implements the 3-stage audit: (1) live fixture binding, (2) genuine data integrity, (3) anti-leakage backtesting.
 
+## Reading the code (for learners)
+
+All three Python files are commented for people reading them for the first time. Suggested order:
+
+1. **`v3_logic.py`** — the model itself. Start with the module header, then `predict_v4_3()`
+   (how a prediction is scored) and `calculate_bankroll_stake_v4_3()` (how the stake is sized).
+2. **`data_fetcher_v4_3_2.py`** — the data layer. Read `fetch_team_data()` first; it is the
+   strict-vs-lenient chain in one function. The file is split into numbered `SECTION`s.
+3. **`app.py`** — the Streamlit UI. Read the three shared helpers (`run_prediction`,
+   `show_source_msg`, `render_scan_result`), then the six tabs in order.
+
+Key idea to keep in mind: every game dict carries a `source` label
+(`api-football-verified` → `api-football-partial` → `llm-hallucinated` → `synthetic-fallback`).
+Only the first is ever presented as verified, and that label is what drives the stake size.
+
 ## Data modes (sidebar toggle 🧪) - STRICT is the default
 
 - 🔒 **Strict (default):** API-Football genuine data only - the LLM is **never** used for statistics.
