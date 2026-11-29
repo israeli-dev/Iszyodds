@@ -15,7 +15,7 @@ app.py only collects input, calls those two modules, and renders the result.
 
 THE LAYOUT
 ----------
-    sidebar     connections (API/LLM keys), mode (strict / lenient), bankroll, team cache
+    sidebar     connections (API/LLM keys), where-data-comes-from panel, bankroll, cache
     tab1 Match        pick ONE match (today / manual / past / future) and predict it
     tab2 Safe matches scan a whole day, predict each match, rank the safest
     tab3 Ask          free-text box: "Arsenal vs Chelsea?", "top 5 games tomorrow"
@@ -36,13 +36,14 @@ import json
 import streamlit as st
 import pathlib
 from datetime import date, timedelta
-from v3_logic import predict_v4_3, calculate_bankroll_stake_v4_3, parse_match_query, parse_day_query, parse_count, wants_prediction, pick_from_pred, MODEL_VERSION
+from v3_logic import predict_v4_3, calculate_bankroll_stake_v4_3, parse_match_query, parse_day_query, parse_count, wants_prediction, pick_from_pred, MODEL_VERSION, DataQualityError
 from data_fetcher_v4_3_2 import (
     fetch_team_data, fetch_v4_3_stats, load_team_cache, fetch_top_5_safe_matches, DEMO_MATCHES,
     log_prediction, log_prediction_v2, log_flagged_match,
     FLAGGED_LOG, PREDICTION_LOG, PREDICTION_LOG_V2, get_secrets,
     fetch_day_fixtures, fetch_fixtures_by_date, fetch_fixtures_between, fetch_fixture_by_id, kickoff_times, update_results_in_log,
     explain_prediction, lagos_today, FINISHED_STATUSES, UPCOMING_STATUSES, get_gemini_key,
+    VERIFIED_SOURCES,
 )
 
 # ---------- page setup ----------
@@ -51,7 +52,7 @@ from data_fetcher_v4_3_2 import (
 st.set_page_config(page_title="Iszyodds", page_icon="⚽", layout="wide")
 
 st.title("⚽ Iszyodds")
-st.caption("Football match predictions from live fixtures. Strict mode uses verified API data only; lenient (AI-mode) lets the LLM supply the data - always marked AI-mode, never verified.")
+st.caption("Football predictions built only from verified fixture data. If a provider returns no genuine data, no prediction is made - nothing is invented to fill the gap.")
 
 # ---------- secrets ----------
 # Read the API keys once. Everything below reuses these two variables (plus gemini_key),
@@ -85,17 +86,31 @@ with st.sidebar:
         st.info("Ollama (local): not running - cloud LLMs used")
 
     st.divider()
-    st.header("Mode")
-    mode_label = st.radio(
-        "Data source",
-        ["Strict - verified API data only (default)", "Lenient (AI-mode) - LLM supplies all data"],
-        index=0,
-        help="Strict: API-Football verified data only, otherwise no prediction. Lenient (AI-mode): the LLM provides fixtures and stats for every feature; estimates are always marked AI-mode, max 0.5% stake, never verified."
-    )
-    mode = "strict" if mode_label.startswith("Strict") else "lenient"  # one canonical value, used everywhere
-    lenient = (mode == "lenient")  # convenience boolean
-    st.caption("Lenient mode: every feature (match lists, safest matches, ask, backtest) runs on LLM data when the API is unavailable." if lenient
-               else "Strict mode: no genuine API data → no prediction. LLM is used for explanations only.")
+
+    # ---------- REMOVED: the "Strict / Lenient" data-source toggle ----------
+    # It is gone by design (v4.4.1). The toggle never actually switched anything useful:
+    #   * "Strict" could not work without an API-Football account (yours is suspended), so it
+    #     only ever showed FLAGGED / 0% stake.
+    #   * "Lenient" stayed "working" only by falling through to fabricated random data.
+    # Which is why the false "form collapse" warning happened at all.
+    # A single, honest rule replaces it: use real data when a provider answers; otherwise say
+    # so and refuse to bet. No switch can turn a guess into a prediction - see the
+    # "Verified / estimated" panel below for the source used on every run.
+    mode = "strict"      # the engine always demands genuine data now
+    lenient = False      # AI-mode downgrading no longer exists as a user choice
+
+    with st.expander("🔎 Where the data comes from", expanded=False):
+        st.markdown(
+            "Every pick is labelled with the source it was built from:\n"
+            "- **verified** - a real provider returned the stats (see the list below)\n"
+            "- **estimated** - no real data was available, so **no bet is made**\n\n"
+            "**Verified sources (machine-readable APIs, not scraped websites):**"
+        )
+        for _sid, _info in VERIFIED_SOURCES.items():
+            st.markdown(f"- **{_info['name']}** - {_info['good_for']} _({_info['free_tier']} free)_")
+        st.caption("Configure this list in `data_fetcher_v4_3_2.py` -> `VERIFIED_SOURCES`. "
+                   "Sites such as forebet.com are deliberately excluded: scraping breaks "
+                   "silently, may breach their terms, and hands the number-extraction to an LLM.")
 
     bankroll = st.number_input("Bankroll ($)", min_value=10, value=1000, step=100)  # the money the stake % is taken from
     cache = load_team_cache()  # {team: id} - also used by the Ask tab
@@ -137,23 +152,46 @@ def run_prediction(home, away, games_played, use_llm, fixture=None):
         h_form, h_season, hs_src, hs_detail, hs_flag = fetch_team_data(home, "home", games_played, use_llm=use_llm, mode=mode, before=as_of)
         a_form, a_season, aw_src, aw_detail, aw_flag = fetch_team_data(away, "away", games_played, use_llm=use_llm, mode=mode, before=as_of)
 
-        # Falsy means None or [] -> at least one side has no usable data. Strict mode is
-        # designed to stop here (FLAGGED, 0% stake) instead of predicting anyway.
+        # Falsy means None or [] -> at least one side has no usable data. There is no
+        # "lenient" escape hatch any more: no verified data means no prediction, and the
+        # page says exactly that (with the provider's own error, so the cause is visible).
         if not h_form or not a_form:
-            st.error(f"FLAGGED INADEQUATE - AVOID 0% (strict: no genuine data, no prediction)\nHome: {hs_src} - {hs_detail}\nAway: {aw_src} - {aw_detail}")
+            st.error(
+                f"**No verified data, so no prediction was made** (this is the intended "
+                f"behaviour, not a failure).\n\n"
+                f"**{home} (home):** {hs_src}\n\n**{away} (away):** {aw_src}\n\n"
+                f"Nothing was invented to fill the gap - a guess is never shown as a pick."
+            )
+            with st.expander("Provider details (why the data was unavailable)"):
+                st.write(f"Home source: {hs_src}")
+                st.write(f"Home detail: {hs_detail}")
+                st.write(f"Away source: {aw_src}")
+                st.write(f"Away detail: {aw_detail}")
+                st.caption("Fix the provider (valid key, quota, active account) and try again. "
+                           "Sources are configured in VERIFIED_SOURCES.")
             log_flagged_match(f"{home} vs {away}" + (f" (fixture {fixture_id})" if fixture_id else ""), "both", games_played,
-                              f"Home: {hs_detail} | Away: {aw_detail}", f"{hs_src} | {aw_src}", "FLAGGED - NO GENUINE DATA")
+                              f"Home: {hs_detail} | Away: {aw_detail}", f"{hs_src} | {aw_src}", "NO VERIFIED DATA - NO PREDICTION")
             return
 
-        final_pred, status, diff, diff_enh, is_unverified = predict_v4_3(  # the engine call
-            h_form, a_form, home, away, bankroll, lenient=lenient, home_season=h_season, away_season=a_season)
+        try:
+            final_pred, status, diff, diff_enh, is_unverified = predict_v4_3(  # the engine call
+                h_form, a_form, home, away, bankroll, lenient=lenient, home_season=h_season, away_season=a_season)
+        except DataQualityError as dq:
+            # A safety check (form collapse, possession trap, ...) failed on VERIFIED data.
+            # That is a real verdict, so it is reported as AVOID - but it is raised, not
+            # faked, which is what previously let fabricated data impersonate a judgement.
+            st.warning(f"**AVOID - 0% stake**\n\nSafety check failed on verified data: {dq}\n\n"
+                       f"Bankroll protected; nothing was staked.")
+            log_flagged_match(f"{home} vs {away}" + (f" (fixture {fixture_id})" if fixture_id else ""), "both", games_played,
+                              str(dq), f"{hs_src} | {aw_src}", "AVOID - SAFETY CHECK")
+            return
         stake_amount, stake_label = calculate_bankroll_stake_v4_3(status, bankroll)
         # The status string produced by the engine ("SURE - 2%", "AVOID 0%", ...) is the
         # single source of truth for risk; this call converts it into money. Keeping stake
         # sizing in one place means the UI can never disagree with the log.
 
         # --- v2 history: fixture-bound, timezone-aware, with snapshot + model version ---
-        data_quality = "VERIFIED (full API stats)" if not is_unverified else "UNVERIFIED (partial/estimated)"
+        data_quality = ("VERIFIED (" + hs_src[:60] + ")") if not is_unverified else "UNVERIFIED (partial)"
         # Log FIRST, render SECOND: the history row is written even if rendering fails, so
         # the audit trail never has holes. Snapshots are the exact data used, truncated to
         # 3500 characters so the CSV stays a reasonable size.
@@ -171,7 +209,7 @@ def run_prediction(home, away, games_played, use_llm, fixture=None):
         # hallucination badge - estimates are never presented as verified
         src_all = f"{hs_src} | {aw_src}".upper()  # look for the honesty labels
         hallucinated = ("HALLUCINATED" in src_all) or ("SYNTHETIC" in src_all)  # estimated data?
-        badge = " 🤖 AI-mode (estimated data)" if (lenient and hallucinated) else ""  # shown next to the pick
+        badge = " ⚠️ AI-mode (estimated data)" if hallucinated else ""  # shown next to the pick
 
         if fixture:
             st.write(f"📌 **Fixture #{fixture_id}** — {league_name} — kickoff **{kick_utc} UTC** — **{kick_local}** (Lagos) — status {fixture.get('status')}"
@@ -266,14 +304,14 @@ def render_scan_result(r, i):
 # pick the match -> choose how many games to look at -> press Predict.
 with tab1:
     st.subheader("Match prediction")
-    # The four sources below. Today/past/future query the API (or the LLM in lenient mode);
+    # The four sources below. Today/past/future query the provider API;
     # manual entry needs no data source at all, which is why it is also the fallback.
     src = st.selectbox(
         "Match source",
         ["📅 Today's matches", "✍️ Manual entry", "🗓️ Past match (pick a date)", "🔮 Future matches (next N days)"],
         index=0,
         key="match_src",
-        help="Fixtures come from API-Football (strict) or the LLM (lenient). Form data is always limited to before the kickoff."
+        help="Fixtures come from the verified provider API. Form data is always limited to before the kickoff."
     )
     home = away = None
     selected_fixture = None
@@ -322,7 +360,8 @@ with tab1:
         # Strict mode plus no API key means there is no way to list real matches. Rather
         # than failing, the page falls back to manual entry (and says so).
         if not api_key and mode == "strict":
-            st.warning("API-Football key missing and strict mode is on - using manual entry. Switch to lenient to list matches via the LLM.")
+            st.warning("No API-Football key, so the fixture list cannot be fetched - using manual entry. "
+                       "Add API_FOOTBALL_KEY (secrets/env) to pick from real fixtures.")
             home, away = manual_inputs("noapi")
             matches = []
         st.caption(msg)
@@ -345,7 +384,7 @@ with tab1:
             st.write(f"**Selected: {home} vs {away}** — {m['league']} ({m['country']}) — kickoff {ku} UTC / {kl} — status {m['status']}{score}")
 
     games_played = st.slider("Games per venue (recent form)", 3, 5, 5)  # sample size
-    use_llm = st.checkbox("Use LLM (explanations in lenient mode; never statistics in strict mode)", value=True)
+    use_llm = st.checkbox("Add an LLM-written explanation (words only - never statistics)", value=True)
     # Note what this checkbox does NOT do: it never lets the LLM supply statistics in strict
     # mode, and in lenient mode it only disables the two LLM sources. The engine and the
     # modes decide what is allowed.
@@ -377,7 +416,8 @@ with tab2:
                                                use_llm=use_llm, bankroll=bankroll, top_n=10, max_scan=max_scan)
         show_source_msg(msg, not top)  # explain the source/limits
         if not top:
-            st.warning("No matches could be predicted for that day. Showing sample matches below (labelled; estimates are AI-mode in lenient, FLAGGED in strict).")
+            st.warning("No verified matches could be predicted for that day. The rows below are "
+                       "clearly-labelled SAMPLE matches, shown only so you can see the layout.")
             # Fallback path: when the scan returns nothing usable, run the same
             # fetch -> predict -> render steps by hand over the demo list. `_` is a
             # throw-away variable name for the tuple slots this loop does not need.
@@ -386,7 +426,11 @@ with tab2:
                     hf, hsn, hs_src, _, _ = fetch_team_data(h, "home", 5, use_llm=use_llm, mode=mode)
                     af, asn, aw_src, _, _ = fetch_team_data(a, "away", 5, use_llm=use_llm, mode=mode)
                     if hf and af:
-                        pred, status, diff, _, is_unv = predict_v4_3(hf, af, h, a, bankroll, lenient=lenient, home_season=hsn, away_season=asn)
+                        try:
+                            pred, status, diff, _, is_unv = predict_v4_3(hf, af, h, a, bankroll, lenient=lenient, home_season=hsn, away_season=asn)
+                        except DataQualityError:
+                            st.write(f"SAMPLE **{h} vs {a}** | no prediction (safety check on verified data)")
+                            continue
                         stake, label = calculate_bankroll_stake_v4_3(status, bankroll)
                         st.write(f"SAMPLE **{h} vs {a}** | {pred} | {status} | Stake ${stake:.0f} | Verified: {not is_unv}")
                     else:
@@ -454,12 +498,12 @@ with tab4:
     st.subheader("Backtest a past date")
     # The invisible `\` marks in the string are just a Python way of writing "the text
     # continues below". The backticks around `as_of` are Markdown for inline code.
-    st.caption("Predicts matches of a past date using ONLY data available before each kickoff (`as_of` - no future-data leakage), then scores the pick against the actual result. Runs in the selected mode: strict uses genuine API data; lenient also works when the API is down (LLM/synthetic as-of data, marked AI-mode).")
+    st.caption("Predicts matches of a past date using ONLY data available before each kickoff (`as_of` - no future-data leakage), then scores the pick against the actual result. Uses verified provider data only; matches without it are skipped, never guessed.")
     d = st.date_input("Backtest date", value=lagos_today() - timedelta(days=1), key="bt_date")
     maxn = st.slider("Max matches to test", 3, 20, 10, key="bt_max")
     if st.button("▶ Run backtest", width='stretch'):
         if not api_key and mode == "strict":
-            st.error("Strict backtest needs API_FOOTBALL_KEY in secrets - or switch to lenient mode to backtest on LLM data.")
+            st.error("The backtest needs API_FOOTBALL_KEY in secrets/env - it measures accuracy on verified data only.")
         else:
             with st.spinner(f"Backtesting {d.isoformat()} ({mode} mode)..."):
                 matches, msg, fsrc = fetch_day_fixtures(d.isoformat(), api_key=api_key, groq_key=groq_key, mode=mode, n=maxn)
@@ -477,8 +521,12 @@ with tab4:
                     skipped += 1
                     st.write(f"— **{m['home']} vs {m['away']}** {hg_}-{ag_} | no data (skipped)")
                     continue
-                pred, status, diff, _, unv = predict_v4_3(hf, af, m["home"], m["away"], bankroll, lenient=lenient,
-                                                         home_season=hsn, away_season=asn)
+                try:
+                    pred, status, diff, _, unv = predict_v4_3(hf, af, m["home"], m["away"], bankroll, lenient=lenient,
+                                                              home_season=hsn, away_season=asn)
+                except DataQualityError:
+                    skipped += 1   # verified data failed a safety check -> not scored
+                    continue
                 pick = pick_from_pred(pred, m["home"], m["away"])
                 decided = "AVOID" not in status and "FLAGGED" not in status  # did the model commit?
                 ok = (pick == actual) if (decided and actual != "?") else None  # None = not scored
@@ -519,7 +567,7 @@ with tab5:
     - API games count as verified only when all required per-match stats (shots, on-target, possession, passes) are genuinely returned; otherwise they are partial and the missing fields are listed. Missing values stay empty - never replaced with invented numbers.
     - **Lenient:** the LLM supplies fixtures and stats when the API is unavailable (Ollama locally, Groq in the cloud with Gemini Flash as fallback); everything it produces is marked **AI-mode**, max 0.5% stake, never labelled verified.
 
-    **No future-data leakage:** when a fixture is selected, team form is fetched with `before=<kickoff>`, so a past match is predicted only from information available before it kicked off. The Backtest tab runs a past date and scores picks against actual results - in strict mode on API data, in lenient mode on LLM data.
+    **No future-data leakage:** when a fixture is selected, team form is fetched with `before=<kickoff>`, so a past match is predicted only from information available before it kicked off. The Backtest tab runs a past date and scores picks against actual results - using verified provider data only.
 
     **Engine:** 80/20 blend = 80% season form (last 15 venue games) + 20% recent form (last N venue games) when API data exists, else recent form only. Shots-on-target weighting, xG overperformance penalty, rest days, opponent-adjusted Elo, home advantage 1.5, threshold 5.0 for a strong pick. Safety checks: form collapse, volatility, missing stats (skipped, not guessed).
 

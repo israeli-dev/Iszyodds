@@ -17,13 +17,21 @@ Key idea to keep in mind: every game dict carries a `source` label
 (`api-football-verified` → `api-football-partial` → `llm-hallucinated` → `synthetic-fallback`).
 Only the first is ever presented as verified, and that label is what drives the stake size.
 
-## Data modes (sidebar toggle 🧪) - STRICT is the default
+## Data sources (v4.4.1) - verified data or no prediction
 
-- 🔒 **Strict (default):** API-Football genuine data only - the LLM is **never** used for statistics.
-  No genuine data → FLAGGED, 0% stake ("no genuine data, no prediction").
-- 🤖 **Lenient (AI-mode):** Ollama/Groq may *estimate* stats (`llm-hallucinated`) or a deterministic
-  synthetic fallback is used - predictions are always marked **AI-mode, max 0.5% stake,
-  never labelled verified**.
+The old **Strict / Lenient toggle has been removed**. It never did anything useful: "Strict"
+could not run without an active API-Football account, and "Lenient" only appeared to work by
+falling through to **fabricated random data** - which is how a team in good form (Bournemouth)
+was shown a false "form collapse" warning.
+
+The rule is now singular and honest:
+
+- A **verified provider** returns the stats → a prediction is made and labelled with its source.
+- No verified data → **no prediction is made** and the page says why (provider error, quota,
+  suspended account). Nothing is invented to fill the gap.
+
+Fabricated data is structurally unable to produce a safety warning: inventing a *risk* is worse
+than inventing a number. Sources and models are configurable constants (see below).
 
 ## Stage 1 - every prediction is bound to a real fixture
 Selected fixture's **ID, league, kickoff in UTC and Africa/Lagos (WAT), status** are shown with the
@@ -49,7 +57,7 @@ When API data exists, else last-5 only. SOT weighting, xG overperformance penalt
 opponent-adjusted Elo, home bonus 1.5, threshold 5.0 for SURE. Unreproducible accuracy claims removed -
 measure real accuracy with the Backtest tab.
 
-Chain: API-Football VERIFIED (strict) | lenient (AI-mode): Ollama/Groq estimates → API-Football → synthetic (all AI-mode, never verified)
+Chain: API-Football VERIFIED → football-data.org / TheSportsDB (cross-check) → otherwise NO prediction
 
 ## Live match sources (no more hardcoded lists; works on any day)
 
@@ -59,6 +67,28 @@ Chain: API-Football VERIFIED (strict) | lenient (AI-mode): Ollama/Groq estimates
 - **💬 Ask** - 'Newcastle vs Everton', 'predict Arsenal vs Chelsea?', 'bet on X against Y' → prediction; "today's matches" / 'tomorrow' / '2026-11-05' → that day's fixture list (API in strict, LLM in lenient); **'predict any 3 matches on 2026-11-05' / 'top 5 games tomorrow' → actually runs predictions for the top N matches of that day** (`wants_prediction` + `parse_count`).
 
 All filtered to popular leagues (PL, La Liga, Serie A, Bundesliga, Ligue 1, UCL...). Live data needs `API_FOOTBALL_KEY`; without it, strict mode FLAGs while lenient mode still works end-to-end on LLM data (AI-mode, 0.5% max).
+
+## Configurable sources (edit in `data_fetcher_v4_3_2.py`)
+
+`VERIFIED_SOURCES` - the ONLY providers that may be called "verified". Each is a documented,
+machine-readable JSON API. Scraping targets such as forebet.com are deliberately excluded:
+scraped HTML breaks without notice, may breach the site's terms, and hands number-extraction
+to an LLM (the exact failure mode behind the false form warning).
+
+| key | provider | good for | free tier |
+| --- | --- | --- | --- |
+| `api-football` | API-Football | fixtures, results, per-match stats (shots, possession, passes, xG) | ~100 req/day |
+| `football-data` | football-data.org | fixtures, results, standings (top leagues) | 10 req/min |
+| `thesportsdb` | TheSportsDB | fixtures, teams, badges | generous |
+
+Model lists (env-overridable, comma-separated, in preference order):
+
+    GROQ_MODELS="openai/gpt-oss-120b,openai/gpt-oss-20b"
+    GEMINI_MODELS="gemini-flash-latest,gemini-flash-lite-latest"
+
+The previous IDs (`llama-3.3-70b-versatile`, `llama-3.1-8b-instant`, `gemini-2.5-*`) were
+retired upstream in 2026 and returned HTTP 404 - which is what started the chain that ended in
+fabricated numbers.
 
 ### Local (your PC):
 pip install -r requirements.txt --only-binary :all:
@@ -74,16 +104,16 @@ streamlit run app.py
 3. Deploy - app auto-detects no Ollama, uses Groq Cloud + API-Football VERIFIED
 
 ### Safety:
-- Ollama/Groq AI-mode estimates (incl. hallucinated) = 0.5% max stake, never shown as verified
-- Cloud LLM chain in lenient: **Ollama (local) -> Groq (llama-3.3-70b-versatile -> llama-3.1-8b-instant) -> Gemini Flash (gemini-3.5-flash -> gemini-3.8-flash -> gemini-2.5-flash -> gemini-2.5-flash-lite)**. Add `GOOGLE_API_KEY` (or `GEMINI_API_KEY`, an AIza... key from Google AI Studio) to secrets so Gemini takes over automatically when Groq fails or exhausts its free tier (HTTP 429). Gemini Flash models are free with daily quotas (429 / RESOURCE_EXHAUSTED when exhausted, resets daily)
-- Groq free tier is exhaustible per model/org (e.g. llama-3.3-70b-versatile: 30 RPM, 1,000 req/day, 100K tokens/day; HTTP 429 when hit, resets 00:00 UTC). The app falls back to a smaller model (llama-3.1-8b-instant) on 429 and shows a clear quota message; run Ollama locally for unlimited AI-mode
+- Estimated/fabricated data is never staked and never shown as verified
+- Cloud LLM chain: **Ollama (local) -> Groq (openai/gpt-oss-120b -> openai/gpt-oss-20b) -> Gemini Flash (gemini-flash-latest -> gemini-flash-lite-latest)**, used for explanations and (optionally) fixture listing. Add `GOOGLE_API_KEY` (or `GEMINI_API_KEY`, an AIza... key from Google AI Studio) to secrets so Gemini takes over automatically when Groq fails or exhausts its free tier (HTTP 429). Gemini Flash models are free with daily quotas (429 / RESOURCE_EXHAUSTED when exhausted, resets daily)
+- Groq free tier is exhaustible per model/org (HTTP 429, resets 00:00 UTC). The app falls back to a smaller model on 429 and shows a clear quota message; run Ollama locally for unlimited AI-mode
 - API-Football VERIFIED = 2% SURE
-- FLAGGED INADEQUATE (strict mode only) = 0% AVOID - Bankroll Protected
+- No verified data = no prediction, 0% stake - bankroll protected
 
 ### Files:
 - .streamlit/secrets.toml - private keys (in .gitignore, never commit)
 - team_ids.json - cache saves API calls
-- flagged_matches.csv - auto logs inadequate (strict mode)
+- flagged_matches.csv - auto logs matches that could not be predicted
 - prediction_history.csv - auto logs predictions
 
 ### 🔐 Key hygiene:

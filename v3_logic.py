@@ -51,7 +51,36 @@ from datetime import datetime, timedelta
 
 # The version string is shown in the UI and stored in every logged prediction, so you can
 # tell which model produced a historical row. Bump it whenever the engine changes.
-MODEL_VERSION = "v4.4.0"
+# v4.4.1 = bug-fix release: "last 3 games" now means the genuinely most recent three
+# (previously it read the three OLDEST, which inverted form warnings), and fabricated
+# (synthetic/synthetic-fallback) data can no longer trigger safety warnings.
+MODEL_VERSION = "v4.4.1"
+
+
+class DataQualityError(ValueError):
+    """Raised when a *verified* prediction cannot be produced from the data supplied.
+
+    Safety checks (form collapse, possession trap, ...) used to return "AVOID" as a normal
+    result. That let fabricated data masquerade as a judgement. Now a failed check raises
+    this error, so the only way to get output from `predict_v4_3(strict=True)` is verified
+    data - and callers must handle "no verified prediction" explicitly.
+    """
+
+
+# Every game dict carries a "source" label. These two are FABRICATED: no real match behind
+# them, so no statistic derived from them is evidence. Safety checks are skipped for them.
+FABRICATED_SOURCES = frozenset({"synthetic-fallback", "synthetic"})
+SOLID_SOURCES = frozenset({"api-football-verified", "api-football-partial"})
+
+
+def _is_fabricated(games):
+    """True when ANY game in the list was invented rather than measured.
+
+    Conservative on purpose: one fabricated game is enough to disqualify the whole list,
+    because "5 games" made of 4 real + 1 random is still not evidence.
+    """
+    return any(str(g.get("source", "")) in FABRICATED_SOURCES for g in (games or []))
+
 
 # Words that are not part of a team name when parsing natural-language requests.
 # Example: for "predict Arsenal vs Chelsea today", a naive split on "vs" gives
@@ -209,18 +238,42 @@ def blend_stats_early(season_stats, last5_stats, n_games):
     return blended
 
 
+def _recent(games, n=3):
+    """Return the n MOST RECENT games from a form list, regardless of its order.
+
+    Why this exists (bug fixed in V4.4.1): the form list is newest-first everywhere in
+    this app (the API is sorted reverse=True and the LLM/synthetic prompts say
+    "most recent first"). The old code used `games[-3:]`, which is the three OLDEST items
+    of a newest-first list - so "last 3 games" actually meant "the 3 oldest games", and a
+    team in GOOD form (e.g. 2, 1, 2 goals recently, with 0s months earlier) was wrongly
+    flagged as "form collapse". Sorting by date makes the result independent of input order.
+
+    Games without a usable date keep their relative position, so callers that pass
+    already-ordered lists behave exactly as before.
+    """
+    def _key(item):
+        idx, g = item
+        return (str(g.get("date") or ""), -idx)   # most recent date first; stable on ties
+
+    ordered = [g for _, g in sorted(enumerate(games or []), key=_key, reverse=True)]
+    return ordered[:n]
+
+
 def calculate_form_collapse(games):
-    """If 0 goals in 2 of last 3 -> collapse.
+    """If 0 goals in 2 of the last 3 games -> collapse.
 
     A team that failed to score in two of its last three games is in bad shape,
     so strict mode refuses to back it and lenient mode applies a penalty.
-    `games[-3:]` = the last three items of the list (Python negative slicing).
+
+    NOTE: only trust this on real/verified data - fabricated (synthetic) games carry no
+    signal, so predict_v4_3 skips this check entirely for them (see `_is_fabricated`).
     """
     if len(games) < 3:
         return False  # not enough evidence to call it a collapse
+    recent = _recent(games, 3)
     # Count how many of those three games ended with 0 goals. .get(...,0) avoids a KeyError
     # when a game dict has no "goals" key.
-    zero_goals = sum(1 for g in games[-3:] if g.get("goals", 0) == 0)
+    zero_goals = sum(1 for g in recent if g.get("goals", 0) == 0)
     return zero_goals >= 2
 
 
@@ -281,9 +334,15 @@ def predict_v4_3(home_games, away_games, home_team, away_team, bankroll=1000, le
       the away team's "last 5" = its last 5 AWAY games only (never mixed). When season form
       (last 15 games at the same venue) is supplied, each side's averages are blended
       80% season + 20% last-5. Otherwise last-5 only.
-    - lenient=True: never returns FLAGGED/AVOID - safety checks become diff penalties +
-      notes and the no-edge branch becomes a small 'lean' prediction. Estimates are
-      always labelled AI-mode (never presented as verified).
+    - lenient=True: never blocks. Safety checks become diff penalties + notes and the
+      no-edge branch becomes a small 'lean' prediction. Estimates are always labelled
+      AI-mode (never presented as verified).
+    - lenient=False (verified mode): a FAILED safety check raises DataQualityError instead
+      of returning "AVOID". Why: returning AVOID made a guess look like a judgement. Now
+      the only way to get a prediction is verified data that also passes every check.
+    - Fabricated data (source 'synthetic-fallback'/'synthetic') is never evidence, so the
+      safety checks are skipped for it entirely - inventing a *risk* is worse than
+      inventing a number. The output is still labelled AI-mode.
 
     ARGUMENTS
         home_games / away_games : lists of game dicts for the home and away team.
@@ -315,27 +374,37 @@ def predict_v4_3(home_games, away_games, home_team, away_team, bankroll=1000, le
             away_games = away_games or [dict(default_game) for _ in range(5)]
             notes.append("missing side replaced with neutral defaults")
         else:
-            # Strict mode: no genuine data = no prediction. 0 stake. This is the app's
-            # headline promise ("no genuine data, no prediction").
-            return "FLAGGED - INADEQUATE DATA - AVOID", "🔴 FLAGGED - INADEQUATE - 0% Stake", 0, 0, False
+            # Verified mode: no genuine data = no prediction. This is the app's headline
+            # promise ("no genuine data, no prediction") - enforced by raising, not by
+            # returning a fake-looking AVOID verdict.
+            raise DataQualityError("no genuine data for one or both sides")
+
+    # Are these numbers real? If any game was invented, every safety check below would be
+    # judging random noise, so they are all skipped (the output is still labelled AI-mode).
+    fabricated = _is_fabricated(home_games) or _is_fabricated(away_games)
 
     # ---------- Safety check 1: form collapse ----------
     # In strict mode a collapse is a hard stop (AVOID). In lenient mode we soften it into
     # a penalty on `diff`. Note the sign: a collapse hurts the home side (-2.0) but is
     # actually good news for the away side (+2.0).
     form_penalty = 0.0
-    if calculate_form_collapse(home_games):
-        if lenient:
-            notes.append(f"{home_team} form-collapse risk (0 goals in 2 of last 3)")
-            form_penalty -= 2.0
-        else:
-            return f"FLAGGED - {home_team} Form Collapse (0 goals in 2 of last 3) - AVOID", "🔴 AVOID - Form Collapse - 0%", 0, 0, False
-    if calculate_form_collapse(away_games):
-        if lenient:
-            notes.append(f"{away_team} form-collapse risk (0 goals in 2 of last 3)")
-            form_penalty += 2.0
-        else:
-            return f"FLAGGED - {away_team} Form Collapse (0 goals in 2 of last 3) - AVOID", "🔴 AVOID - Form Collapse - 0%", 0, 0, False
+    if fabricated:
+        notes.append("safety checks skipped: fabricated data (no real matches behind it)")
+    else:
+        home_collapse = calculate_form_collapse(home_games)
+        away_collapse = calculate_form_collapse(away_games)
+        if home_collapse:
+            if lenient:
+                notes.append(f"{home_team} form-collapse risk (0 goals in 2 of last 3)")
+                form_penalty -= 2.0
+            else:
+                raise DataQualityError(f"{home_team} form collapse (0 goals in 2 of last 3)")
+        if away_collapse:
+            if lenient:
+                notes.append(f"{away_team} form-collapse risk (0 goals in 2 of last 3)")
+                form_penalty += 2.0
+            else:
+                raise DataQualityError(f"{away_team} form collapse (0 goals in 2 of last 3)")
 
     # ---------- Averages (missing fields ignored) + genuine 80/20 season/form blend ----------
     hs = _avg_stats(home_games)   # home-side averages from recent venue games
@@ -363,7 +432,8 @@ def predict_v4_3(home_games, away_games, home_team, away_team, bankroll=1000, le
     # ---------- Safety check 2: volatility ----------
     # Unpredictable goal output (std > 1.5) costs a flat 1.0 of confidence.
     volatility_penalty = 0
-    if calculate_volatility_penalty(home_games) > 1.5 or calculate_volatility_penalty(away_games) > 1.5:
+    if not fabricated and (calculate_volatility_penalty(home_games) > 1.5
+                           or calculate_volatility_penalty(away_games) > 1.5):
         volatility_penalty = 1.0
         if lenient:
             notes.append("high goal volatility")
@@ -371,12 +441,12 @@ def predict_v4_3(home_games, away_games, home_team, away_team, bankroll=1000, le
     # ---------- Safety check 3: possession trap (home side only) ----------
     # Only runs when both poss & shots are actually known - we never punish unknown data.
     poss_penalty = 0.0
-    if calculate_possession_trap(hs.get("poss"), hs.get("shots")):
+    if not fabricated and calculate_possession_trap(hs.get("poss"), hs.get("shots")):
         if lenient:
             notes.append(f"{home_team} possession-trap pattern ({hs['poss']:.0f}% poss, {hs['shots']:.0f} shots)")
             poss_penalty -= 1.5
         else:
-            return f"FLAGGED - {home_team} Possession Trap ({hs['poss']:.0f}% poss, {hs['shots']:.0f} shots) - AVOID", "🔴 AVOID - Possession Trap - 0%", 0, 0, False
+            raise DataQualityError(f"{home_team} possession trap ({hs['poss']:.0f}% poss, {hs['shots']:.0f} shots)")
 
     # ---------- The core number: base_diff ----------
     # Compare the two teams' averages, weighting each stat by how predictive it is:
