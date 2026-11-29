@@ -10,18 +10,20 @@ top-to-bottom each time the user clicks a button or changes a widget.
 
 Since a script reruns constantly, all the "thinking" lives elsewhere:
     v3_logic.py              -> the prediction maths and text parsing
-    data_fetcher_v4_3_2.py   -> all data sources (API, LLMs, caches, logs)
+    data_fetcher_v4_3_2.py   -> data chain (multi-model recall + open data, caches, logs)
+    sources.py               -> the free open-data providers (football-data.org, TheSportsDB)
+    consensus.py             -> merges independent recalls and audits them
 app.py only collects input, calls those two modules, and renders the result.
 
 THE LAYOUT
 ----------
-    sidebar     connections (API/LLM keys), where-data-comes-from panel, bankroll, cache
+    sidebar     connections (LLM keys, open-data providers), evidence panel, bankroll, cache
     tab1 Match        pick ONE match (today / manual / past / future) and predict it
     tab2 Safe matches scan a whole day, predict each match, rank the safest
     tab3 Ask          free-text box: "Arsenal vs Chelsea?", "top 5 games tomorrow"
     tab4 Backtest     predict a past date using only pre-kickoff data, then score it
     tab5 Audit        a written explanation of the methodology
-    tab6 Logs         browse/download the CSVs, refresh results, clear the logs
+    tab6 Logs         browse/download the CSVs, fill in finished results, clear the logs
 
 HOW TO READ THIS FILE
 ---------------------
@@ -41,7 +43,7 @@ from data_fetcher_v4_3_2 import (
     fetch_team_data, fetch_v4_3_stats, load_team_cache, fetch_top_5_safe_matches, DEMO_MATCHES,
     log_prediction, log_prediction_v2, log_flagged_match,
     FLAGGED_LOG, PREDICTION_LOG, PREDICTION_LOG_V2, get_secrets,
-    fetch_day_fixtures, fetch_fixtures_by_date, fetch_fixtures_between, fetch_fixture_by_id, kickoff_times, update_results_in_log,
+    fetch_day_fixtures, kickoff_times, update_results_in_log,
     explain_prediction, lagos_today, FINISHED_STATUSES, UPCOMING_STATUSES, get_gemini_key,
     VERIFIED_SOURCES,
 )
@@ -55,17 +57,28 @@ st.title("⚽ Iszyodds")
 st.caption("Football predictions built only from verified fixture data. If a provider returns no genuine data, no prediction is made - nothing is invented to fill the gap.")
 
 # ---------- secrets ----------
-# Read the API keys once. Everything below reuses these two variables (plus gemini_key),
-# so there is a single place where keys enter the app.
-api_key, groq_key = get_secrets()
+# Read the LLM keys once. Everything below reuses these variables (plus gemini_key), so
+# there is a single place where keys enter the app. There is no football-site API key any
+# more: the free open-data providers in sources.py need at most a free token.
+_api_unused, groq_key = get_secrets()
 # `with st.sidebar:` puts every widget created inside the block into the left sidebar.
 # Nothing here affects the prediction maths - it only configures and reports.
 with st.sidebar:
     st.header("Connections")
-    if api_key:
-        st.success(f"API-Football: connected ({api_key[:4]}...{api_key[-4:]})")
-    else:
-        st.error("API-Football: not configured (secrets.toml / env)")
+    # Open-data providers replace the old API-Football panel. Each one says whether it is
+    # configured and what it is good for, so the user always knows what backs a "verified"
+    # label. Unconfigured is not an error: the app still runs on multi-model consensus.
+    try:
+        from sources import providers_status
+        _providers = providers_status()
+    except Exception as _e:  # pragma: no cover - defensive only
+        _providers = {}
+        st.warning(f"Open-data providers unavailable: {_e}")
+    for _pid, _pinfo in _providers.items():
+        if _pinfo["configured"]:
+            st.success(f"{_pinfo['name']}: ready - {_pinfo['good_for']}")
+        else:
+            st.info(f"{_pinfo['name']}: not configured (optional, {_pinfo['env']})")
     if groq_key:
         st.success(f"Groq LLM: connected ({groq_key[:6]}...)")
     else:
@@ -88,32 +101,34 @@ with st.sidebar:
     st.divider()
 
     # ---------- no user-facing mode toggle (v4.5.0) ----------
-    # There is a single fixed chain, applied to every request:
-    #   1. API-Football        - factual, used whenever a key works
-    #   2. LLM recall          - the model recalls real matches, audited by the verifier
-    #   3. nothing             - "no verified data, no prediction"
-    # Fabricated random data is no longer part of the chain, so no switch can turn a guess
-    # into a pick. What replaces the toggle is full disclosure: every result states which
-    # of those three levels it came from.
-    mode = "lenient"     # allow the audited LLM path after the API
+    # There is a single fixed chain, applied to every request (v5.0.0):
+    #   1. open-data providers - free fixtures/results, the independent anchor
+    #   2. multi-model recall  - several independent families answer the same question
+    #   3. consensus audit     - agreement counts as evidence; disagreement is dropped
+    #   4. nothing             - "no verified data, no prediction"
+    # Fabricated random data is not part of the chain, so no switch can turn a guess into a
+    # pick. What replaces the toggle is full disclosure: every result states its evidence.
+    mode = "lenient"     # allow the audited LLM path alongside the open data
     lenient = True
 
     with st.expander("🔎 Where the data comes from", expanded=False):
         st.markdown(
             "Every pick states the evidence behind it, strongest first:\n"
-            "1. **verified** - API-Football returned the stats\n"
-            "2. **recalled + cross-checked** - the model recalled the matches and an "
-            "independent check agreed on the results\n"
-            "3. **recalled (unverified)** - the model recalled them but nothing could "
-            "confirm them; confidence is capped\n"
-            "4. no data -> **no prediction** (nothing is invented)\n\n"
-            "**Provider order:**"
+            "1. **verified** - independent models recalled the result AND the free open-data "
+            "provider confirms it\n"
+            "2. **cross-checked** - two or more independent model families agree (no anchor "
+            "available yet)\n"
+            "3. **single source** - one model recalled it and nothing could confirm it; the "
+            "stake is capped\n"
+            "4. disagreement, or no data -> **no prediction** (nothing is invented)\n\n"
+            "**Open-data providers:**"
         )
         for _sid, _info in VERIFIED_SOURCES.items():
             st.markdown(f"- **{_info['name']}** - {_info['good_for']} _({_info['free_tier']} free)_")
         st.caption("Configure this list in `data_fetcher_v4_3_2.py` -> `VERIFIED_SOURCES`. "
                    "Sites such as forebet.com are deliberately excluded: scraping breaks "
-                   "silently, may breach their terms, and hands the number-extraction to an LLM.")
+                   "silently, may breach their terms, and hands the number-extraction to an LLM. "
+                   "No football-site API key or subscription is needed anywhere in this app.")
 
     bankroll = st.number_input("Bankroll ($)", min_value=10, value=1000, step=100)  # the money the stake % is taken from
     cache = load_team_cache()  # {team: id} - also used by the Ask tab
@@ -160,20 +175,21 @@ def run_prediction(home, away, games_played, use_llm, fixture=None):
         # page says exactly that (with the provider's own error, so the cause is visible).
         if not h_form or not a_form:
             st.error(
-                f"**No verified data, so no prediction was made** (this is the intended "
+                f"**No trustworthy data, so no prediction was made** (this is the intended "
                 f"behaviour, not a failure).\n\n"
-                f"The API was tried first, then the model was asked to recall real matches; "
-                f"neither produced enough trustworthy data.\n\n"
+                f"The open-data providers were asked first, then independent models were asked "
+                f"to recall the matches; the answers were not good enough to stand behind.\n\n"
                 f"**{home} (home):** {hs_src}\n\n**{away} (away):** {aw_src}\n\n"
                 f"Nothing was invented to fill the gap - a guess is never shown as a pick."
             )
-            with st.expander("Provider details (why the data was unavailable)"):
-                st.write(f"Home source: {hs_src}")
+            with st.expander("Why the data was unavailable (full audit trail)"):
+                st.write(f"Home: {hs_src}")
                 st.write(f"Home detail: {hs_detail}")
-                st.write(f"Away source: {aw_src}")
+                st.write(f"Away: {aw_src}")
                 st.write(f"Away detail: {aw_detail}")
-                st.caption("Fix the provider (valid key, quota, active account) and try again. "
-                           "Sources are configured in VERIFIED_SOURCES.")
+                st.caption("Common causes: no model key / local Ollama not running, a model quota "
+                           "(HTTP 429), or the open-data anchor contradicting the recall. Sources "
+                           "are configured in VERIFIED_SOURCES; providers in sources.py.")
             log_flagged_match(f"{home} vs {away}" + (f" (fixture {fixture_id})" if fixture_id else ""), "both", games_played,
                               f"Home: {hs_detail} | Away: {aw_detail}", f"{hs_src} | {aw_src}", "NO VERIFIED DATA - NO PREDICTION")
             return
@@ -296,13 +312,14 @@ def render_scan_result(r, i):
         st.write(f"**{r['pred']}**")
         st.write(f"{r['status_text']}{badge} | Stake **${r['stake']:.0f}** ({r['stake_label']}) | Verified: {r['verified']} | diff {r['diff']:.1f}")
         st.write(f"📌 Fixture #{r['fixture_id']} — kickoff {ku} UTC / {kl}" + (f" — result {r['result']}" if r.get("result") else ""))
-        tier_names = {0: "verified API", 1: "partial API", 2: "LLM-supplied (AI-mode)", 3: "synthetic (AI-mode)"}  # tier -> words
+        tier_names = {0: "verified (open data agrees)", 1: "cross-checked (models agree)",
+                      2: "single source (unconfirmed)", 3: "no usable data"}  # tier -> words
         st.caption(f"Data: {tier_names.get(r.get('data_tier', 0), '?')} | Home src: {r['home_src']} | Away src: {r['away_src']}")
     log_prediction_v2({
         "fixture_id": r["fixture_id"], "home": r["home"], "away": r["away"], "league": r["league"],
         "kickoff_utc": ku, "kickoff_local": kl, "as_of": str(r.get("kickoff") or ""), "mode": mode,
         "home_source": r["home_src"], "away_source": r["away_src"],
-        "data_quality": "VERIFIED (full API stats)" if r["verified"] else "AI-mode (partial/estimated)",
+        "data_quality": "VERIFIED (open-data anchor agrees)" if r["verified"] else "cross-checked / single source",
         "prediction": r["pred"], "status": r["status_text"], "stake": f"${r['stake']:.0f} ({r['stake_label']})",
         "bankroll": bankroll, "is_unverified": not r["verified"], "diff": r["diff"], "result": r.get("result", ""),
     })
@@ -322,7 +339,7 @@ with tab1:
         ["📅 Today's matches", "✍️ Manual entry", "🗓️ Past match (pick a date)", "🔮 Future matches (next N days)"],
         index=0,
         key="match_src",
-        help="Fixtures come from the verified provider API. Form data is always limited to before the kickoff."
+        help="Fixtures come from the free open-data providers. Form data is always limited to before the kickoff."
     )
     home = away = None
     selected_fixture = None
@@ -345,34 +362,34 @@ with tab1:
     if src == "✍️ Manual entry":
         home, away = manual_inputs("manual")
     else:
-        today = lagos_today()  # 'today' in Lagos time, not UTC (API-Football dates are UTC)
+        today = lagos_today()  # 'today' in Lagos time, not UTC (providers mostly publish UTC)
         matches, msg = [], ""
         if src.startswith("📅"):
             target = today.isoformat()
-            matches, msg, fsrc = fetch_day_fixtures(target, api_key=api_key, groq_key=groq_key, mode=mode, n=30)
+            matches, msg, fsrc = fetch_day_fixtures(target, groq_key=groq_key, mode=mode, n=30)
             # today's matches = ALL unplayed matches of the day, including live ones; exclude finished
             matches = [m for m in matches if m["status"] in UPCOMING_STATUSES]  # no finished games today
             msg += f" (today {target}, unplayed + live: {len(matches)})"
         elif src == "🗓️ Past match (pick a date)":
             d = st.date_input("Match date", value=today - timedelta(days=1), max_value=today, key="past_date")
-            matches, msg, fsrc = fetch_day_fixtures(d.isoformat(), api_key=api_key, groq_key=groq_key, mode=mode, n=30)
+            matches, msg, fsrc = fetch_day_fixtures(d.isoformat(), groq_key=groq_key, mode=mode, n=30)
             if fsrc == "api":
                 matches = [m for m in matches if m["status"] in FINISHED_STATUSES]  # a result is needed
                 msg += f" (finished only: {len(matches)})"
         else:
             days = st.slider("How many days ahead?", 1, 14, 7, key="future_days")
-            if api_key:
-                matches, msg = fetch_fixtures_between(today.isoformat(), (today + timedelta(days=days)).isoformat(), api_key)
-                matches = [m for m in matches if m["status"] in UPCOMING_STATUSES]
-                msg += f" (not started / in play: {len(matches)})"
-            else:
-                matches, msg, fsrc = fetch_day_fixtures((today + timedelta(days=days)).isoformat(), api_key=None, groq_key=groq_key, mode=mode, n=30)
-                msg += " (approximate day via LLM)"
-        # Strict mode plus no API key means there is no way to list real matches. Rather
-        # than failing, the page falls back to manual entry (and says so).
-        if not api_key and mode == "strict":
-            st.warning("No API-Football key, so the fixture list cannot be fetched - using manual entry. "
-                       "Add API_FOOTBALL_KEY (secrets/env) to pick from real fixtures.")
+            # The open-data layer knows how to walk a date range; use it for the whole window
+            # instead of pretending the last day of the window is "the" day.
+            from sources import fetch_fixtures_range
+            today_iso = today.isoformat()
+            to_iso = (today + timedelta(days=days)).isoformat()
+            matches, msg = fetch_fixtures_range(today_iso, to_iso)
+            matches = [m for m in matches if m["status"] in UPCOMING_STATUSES]
+            msg += f" (not started / in play: {len(matches)})"
+        if not matches:
+            # Nothing verified to list. Rather than silently failing, fall back to manual entry
+            # and say exactly why - the user can still type a match in by hand.
+            st.info("No fixtures from the open-data providers for this selection - using manual entry.")
             home, away = manual_inputs("noapi")
             matches = []
         st.caption(msg)
@@ -419,11 +436,11 @@ with tab2:
         d = st.date_input("Match date", value=lagos_today(), key="bulk_date")
     with c2:
         max_scan = st.slider("Matches to scan", 5, 15, 10, key="bulk_scan")
-    st.caption("Matches of that day that are not finished (today/future) are scanned; ranked by data quality first (verified API > partial API > LLM > synthetic = lowest hallucination probability), then by safety.")
+    st.caption("Matches of that day that are not finished (today/future) are scanned; ranked by data quality first (verified by open data > cross-checked by models > single source), then by safety.")
     # `width='stretch'` makes the button fill the column width (newer Streamlit API).
     if st.button("🔍 Fetch safe matches", width='stretch'):
         with st.spinner(f"Scanning up to {max_scan} matches of {d.isoformat()} and predicting each..."):
-            top, msg = fetch_top_5_safe_matches(api_key=api_key, groq_key=groq_key, date_str=d.isoformat(), games_played=5, mode=mode,
+            top, msg = fetch_top_5_safe_matches(groq_key=groq_key, date_str=d.isoformat(), games_played=5, mode=mode,
                                                use_llm=use_llm, bankroll=bankroll, top_n=10, max_scan=max_scan)
         show_source_msg(msg, not top)  # explain the source/limits
         if not top:
@@ -478,7 +495,7 @@ with tab3:
                 # day + prediction intent -> RUN predictions for the top N matches of that day
                 n = parse_count(query, default=3)  # 'any 3 matches' -> 3
                 with st.spinner(f"Predicting the top {n} matches of {day}..."):
-                    top, msg = fetch_top_5_safe_matches(api_key=api_key, groq_key=groq_key, date_str=day, top_n=n, max_scan=max(10, n), mode=mode, use_llm=use_llm, bankroll=bankroll)
+                    top, msg = fetch_top_5_safe_matches(groq_key=groq_key, date_str=day, top_n=n, max_scan=max(10, n), mode=mode, use_llm=use_llm, bankroll=bankroll)
                 show_source_msg(msg, not top)
                 if not top:
                     st.warning(f"No predictable matches found for {day}.")
@@ -486,7 +503,7 @@ with tab3:
                     for i, r in enumerate(top, 1):
                         render_scan_result(r, i)
             else:
-                matches, msg, fsrc = fetch_day_fixtures(day, api_key=api_key, groq_key=groq_key, mode=mode, n=25)
+                matches, msg, fsrc = fetch_day_fixtures(day, groq_key=groq_key, mode=mode, n=25)
             # Otherwise: just LIST that day's fixtures (no predictions). This is the cheap
             # path - one fixture request instead of one data fetch per team per match.
                 show_source_msg(f"{msg} — {day}" if matches else msg, not matches)
@@ -509,16 +526,20 @@ with tab4:
     st.subheader("Backtest a past date")
     # The invisible `\` marks in the string are just a Python way of writing "the text
     # continues below". The backticks around `as_of` are Markdown for inline code.
-    st.caption("Predicts matches of a past date using ONLY data available before each kickoff (`as_of` - no future-data leakage), then scores the pick against the actual result. Uses verified provider data only; matches without it are skipped, never guessed.")
+    st.caption("Predicts matches of a past date using ONLY data available before each kickoff (`as_of` - no future-data leakage), then scores the pick against the actual result. Matches without a real final score are skipped, never guessed.")
     d = st.date_input("Backtest date", value=lagos_today() - timedelta(days=1), key="bt_date")
     maxn = st.slider("Max matches to test", 3, 20, 10, key="bt_max")
     if st.button("▶ Run backtest", width='stretch'):
-        if not api_key and mode == "strict":
-            st.error("The backtest needs API_FOOTBALL_KEY in secrets/env - it measures accuracy on verified data only.")
-        else:
-            with st.spinner(f"Backtesting {d.isoformat()} ({mode} mode)..."):
-                matches, msg, fsrc = fetch_day_fixtures(d.isoformat(), api_key=api_key, groq_key=groq_key, mode=mode, n=maxn)
-                finished = [m for m in matches if m["status"] in FINISHED_STATUSES][:maxn] if fsrc == "api" else matches[:maxn]  # API: finished only
+        with st.spinner(f"Backtesting {d.isoformat()}..."):
+            matches, msg, fsrc = fetch_day_fixtures(d.isoformat(), groq_key=groq_key, mode=mode, n=maxn)
+            # A genuine backtest needs a real final score. Recalled fixtures with no score are
+            # simply not scoreable - they are not silently treated as correct.
+            finished = [m for m in matches
+                        if m["status"] in FINISHED_STATUSES and m.get("home_goals") is not None
+                        and m.get("away_goals") is not None][:maxn]
+            if not finished:
+                st.warning("No finished matches with a real score were available for that date, "
+                           "so there is nothing to score. Try another date.")
             st.caption(f"{msg} — {len(finished)} matches tested")
             total = correct = skipped = 0  # the three counters
             for m in finished:
@@ -573,18 +594,27 @@ with tab5:
     st.markdown("""
     **Fixture binding:** every prediction is tied to a specific fixture - league, kickoff in **UTC and Lagos time (WAT)**, status - and logged with a data snapshot, data sources and result.
 
-    **Data integrity:**
-    - **Strict (default):** API-Football only; the LLM is never used for statistics. No genuine data → no prediction, 0% stake.
-    - API games count as verified only when all required per-match stats (shots, on-target, possession, passes) are genuinely returned; otherwise they are partial and the missing fields are listed. Missing values stay empty - never replaced with invented numbers.
-    - **Lenient:** the LLM supplies fixtures and stats when the API is unavailable (Ollama locally, Groq in the cloud with Gemini Flash as fallback); everything it produces is marked **AI-mode**, max 0.5% stake, never labelled verified.
+    **No football-website API.** There is no API-Football client, no key and no subscription in this project. Two things replace it:
+    - **free open-data providers** (football-data.org, TheSportsDB, both JSON, no paid tier) supply fixtures, kickoffs and final results - the independent anchor;
+    - **independent model families** (local Ollama, Groq, Gemini) are each asked the same question about a team's recent games, and their answers are compared.
 
-    **No future-data leakage:** when a fixture is selected, team form is fetched with `before=<kickoff>`, so a past match is predicted only from information available before it kicked off. The Backtest tab runs a past date and scores picks against actual results - using verified provider data only.
+    **The trust ladder** - every game carries exactly one of these labels, and the UI shows it:
+    1. **verified** - the models recalled a result and the open-data anchor confirms it.
+    2. **cross-checked** - two or more independent model families agree, but no anchor covers that competition.
+    3. **single source** - one model recalled it and nothing confirms it. Recorded, but stake-capped and never called verified.
+    4. **no prediction** - sources disagree with no anchor to break the tie, or nothing was returned. The match is dropped, not guessed.
 
-    **Engine:** 80/20 blend = 80% season form (last 15 venue games) + 20% recent form (last N venue games) when API data exists, else recent form only. Shots-on-target weighting, xG overperformance penalty, rest days, opponent-adjusted Elo, home advantage 1.5, threshold 5.0 for a strong pick. Safety checks: form collapse, volatility, missing stats (skipped, not guessed).
+    **Missing values stay missing.** Per-match detail such as xG, shots and possession has no free open-data source, so it is often `None`. It is listed in `missing_fields` and the model works around it - it is never replaced with an invented number to make a prediction look complete.
+
+    **Honest limits.** Consensus is not truth: two models can share the same wrong memory. An anchor confirms *results*, not performance detail. football-data.org's free tier covers major competitions only, so minor leagues typically land at cross-checked or single-source.
+
+    **No future-data leakage:** when a fixture is selected, team form is fetched with `before=<kickoff>`, so a past match is predicted only from information available before it kicked off. The cutoff is enforced twice - on the model output and on the anchor's dates. The Backtest tab runs a past date and scores picks against actual results, and skips any match without a real final score.
+
+    **Engine:** 80/20 blend = 80% season form (last 15 venue games) + 20% recent form (last N venue games) where that much audited data exists, else recent form only. Shots-on-target weighting, xG overperformance penalty, rest days, opponent-adjusted Elo, home advantage 1.5, threshold 5.0 for a strong pick. Safety checks: form collapse, volatility, missing stats (skipped, not guessed).
 
     **Honest accuracy:** earlier "85% accuracy" claims were not reproducible and were removed - measure real accuracy with the Backtest tab on past dates.
 
-    **Where the data comes from:** "today" is the current date in Lagos time (API dates are UTC); today's list = all unplayed + live matches of that day, finished excluded. Safe matches scans up to 10 matches of the chosen day (auto-widens +2 days if the API day is genuinely empty) and ranks by data quality first (verified API > partial API > LLM > synthetic), then by safety. The Ask tab understands day queries ('today's matches', 'predict any 3 matches on 2026-11-05', 'top 5 games tomorrow') and runs predictions for that day's top matches. Fixture responses are cached 5 min to protect the API quota. API errors/quota are reported explicitly instead of showing "no fixtures".
+    **Where the data comes from:** "today" is the current date in Lagos time (providers mostly publish UTC); today's list = all unplayed + live matches of that day, finished excluded. Safe matches scans up to 10 matches of the chosen day, widening the window by up to 2 days through the same providers when the day is genuinely empty, and ranks by data quality first (verified > cross-checked > single source), then by safety. The Ask tab understands day queries ("today's matches", "predict any 3 matches on 2026-11-05", "top 5 games tomorrow") and runs predictions for that day's top matches. Provider responses are cached 10 minutes to respect the free rate limits (football-data.org: 10 requests/minute). Provider errors, rate limits and missing keys are reported explicitly instead of showing "no fixtures".
     """)
 
 # ============================================================================
@@ -626,12 +656,13 @@ with tab6:
     c1, c2 = st.columns(2)
     with c1:
         # These two buttons change files, not just the screen:
-        #   * Update -> fetch finished fixtures and fill the "result" column
+        #   * Update -> ask the open-data providers for finished fixtures and fill the
+        #               "result" column (no football-site API key involved)
         #   * Clear  -> delete the three CSVs
         # `st.rerun()` restarts the script so the tables above show the new state;
         # without it the page would display stale data until the next click.
-        if st.button("🔄 Update results from API (fill H/D/A for finished fixtures)"):
-            n, mmsg = update_results_in_log(api_key)
+        if st.button("🔄 Fill in results from open data (H/D/A for finished fixtures)"):
+            n, mmsg = update_results_in_log()
             st.info(mmsg)
             if n:
                 st.rerun()

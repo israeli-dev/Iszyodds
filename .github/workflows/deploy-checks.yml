@@ -31,3 +31,9 @@ jobs:
       # static import check cannot see.
       - name: App smoke test (all tabs)
         run: python tests/test_app.py
+
+      # The evidence rules of v5.0.0: agreement -> cross-checked, anchor match -> verified,
+      # disagreement -> dropped, impossible values -> rejected. All HTTP is stubbed, so this
+      # runs with no network and no keys.
+      - name: Consensus / trust-ladder rules
+        run: python tests/test_consensus.py

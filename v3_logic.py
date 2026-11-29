@@ -39,10 +39,10 @@ GLOSSARY OF FOOTBALL/STATS TERMS USED BELOW
 * Elo            = a rating number for a team's strength (like chess ratings).
                    Here it is the *opponent's* Elo, used to judge how hard the games were.
 * rest_days      = days between a team's last match and the next one (fatigue signal).
-* lenient mode   = "AI-mode": the app is allowed to use estimated (LLM/synthetic) data.
-                   It never blocks a prediction; it downgrades it instead.
-* strict mode    = default: only genuinely verified API data is trusted. If data is
-                   missing, the app refuses to predict (FLAGGED / AVOID, 0% stake).
+* lenient mode   = "AI-mode": estimated (LLM/synthetic) data may be used. It never blocks
+                   a prediction; it downgrades it instead.
+* strict mode    = only data audited by consensus (and, where possible, an open-data anchor)
+                   is trusted. If that is missing, the app refuses to predict.
 """
 
 import math
@@ -58,7 +58,7 @@ from datetime import datetime, timedelta
 #          Fabricated random data is no longer part of the prediction chain at all.
 # v4.5.1 = pinned the free-tier LLM models (Gemini gemini-3.8-flash -> gemini-3.5-flash-lite);
 #          a retired model ID now fails loudly by name instead of silently.
-MODEL_VERSION = "v4.5.1"
+MODEL_VERSION = "v5.0.0"
 
 
 class DataQualityError(ValueError):
@@ -74,9 +74,20 @@ class DataQualityError(ValueError):
 # Every game dict carries a "source" label. These two are FABRICATED: no real match behind
 # them, so no statistic derived from them is evidence. Safety checks are skipped for them.
 FABRICATED_SOURCES = frozenset({"synthetic-fallback", "synthetic"})
-SOLID_SOURCES = frozenset({"api-football-verified", "api-football-partial"})
+# v5.0.0: "solid" now means "audited by consensus", not "returned by one website API".
+#   consensus-verified -> models and the open-data anchor agree on the result
+#   consensus-checked  -> two independent model families agree, no anchor for that league
+# The legacy api-football-* labels are kept in the set so old log rows still parse.
+SOLID_SOURCES = frozenset({
+    "consensus-verified", "consensus-checked",
+    "api-football-verified", "api-football-partial",
+})
 
-# Model-recalled games (audited by data_fetcher.verify_llm_games). They are evidence, but
+# The one label that may be presented to the user as "verified". Kept as a named constant so
+# the rule lives in exactly one place.
+VERIFIED_SOURCE_LABELS = frozenset({"consensus-verified", "api-football-verified"})
+
+# Model-recalled games (audited by consensus.merge_sources). They are evidence, but
 # NOT facts: "llm-corroborated" agreed with an independent anchor, "llm-recall" did not.
 LLM_SOURCES = frozenset({"llm-recall", "llm-corroborated"})
 
@@ -84,21 +95,37 @@ LLM_SOURCES = frozenset({"llm-recall", "llm-corroborated"})
 def data_confidence(games):
     """Describe how solid a form list is, in words the UI can show.
 
-    Returns one of: "verified", "recalled+cross-checked", "recalled (unverified)",
-    "partial", or "fabricated". Ordered from strongest to weakest evidence.
+    The v5.0.0 ladder, strongest first:
+
+        "verified"              models agree AND the open-data anchor confirms the result
+        "cross-checked"         independent model families agree; no anchor for that league
+        "single source"         one source only - recorded, never presented as verified
+        "fabricated"            random/synthetic placeholder data (AI-mode only)
+
+    "none" is returned for an empty list. Legacy labels (api-football-verified,
+    llm-corroborated) still map onto the same three levels so old logs stay readable.
     """
     srcs = {str(g.get("source", "")) for g in (games or [])}
     if not srcs:
         return "none"
-    if srcs <= {"api-football-verified"}:
-        return "verified"
-    if srcs <= {"llm-corroborated"}:
-        return "recalled+cross-checked"
-    if srcs <= LLM_SOURCES:
-        return "recalled (unverified)"
     if srcs & {"synthetic-fallback", "synthetic"}:
         return "fabricated"
-    return "partial"
+    # A form list is only as strong as its WEAKEST game: 4 verified games + 1 unconfirmed
+    # game is not "verified". Map each game to a rank and report the weakest one, which also
+    # handles a mixed list (an earlier version compared the whole set to each level at once,
+    # so a list holding two different good labels matched nothing and returned "partial").
+    rank = {}
+    for s in srcs:
+        if s in ("consensus-verified", "api-football-verified"):
+            rank[s] = 0
+        elif s in ("consensus-checked", "llm-corroborated"):
+            rank[s] = 1
+        elif s in ({"consensus-single"} | LLM_SOURCES):
+            rank[s] = 2
+        else:
+            rank[s] = 3
+    weakest = max(rank.values())
+    return {0: "verified", 1: "cross-checked", 2: "single source"}.get(weakest, "partial")
 
 
 def _is_fabricated(games):
@@ -355,9 +382,10 @@ def predict_v4_3(home_games, away_games, home_team, away_team, bankroll=1000, le
                  home_season=None, away_season=None):
     """V4.4 prediction engine.
 
-    - Data integrity: averages ignore missing (None) fields; missing API fields are
-      reported as notes on the status. A side counts as VERIFIED only when every game
-      is sourced 'api-football-verified' (real per-match stats for all required fields).
+    - Data integrity: averages ignore missing (None) fields; missing fields are reported
+      as notes on the status. A side counts as VERIFIED only when every game is sourced
+      'consensus-verified' - i.e. independent model recall that the free open-data anchor
+      confirms. Anything weaker (cross-checked, single source) is not called verified.
     - 80/20 blend, VENUE-SPECIFIC: the home team's "last 5" = its last 5 HOME games only;
       the away team's "last 5" = its last 5 AWAY games only (never mixed). When season form
       (last 15 games at the same venue) is supplied, each side's averages are blended
@@ -447,15 +475,23 @@ def predict_v4_3(home_games, away_games, home_team, away_team, bankroll=1000, le
         ss = _avg_stats(away_season)
         aw = {k: 0.8 * ss.get(k, aw.get(k, 0)) + 0.2 * aw.get(k, 0) for k in set(aw) | set(ss)}
 
-    # ---------- Make missing API fields visible (data integrity) ----------
-    # Only for real API data; hallucinated/synthetic estimates are already covered by the
-    # AI-mode label. The set comprehension collects every field the API failed to return
-    # for any game, so the user can see exactly what was missing.
+    # ---------- Make missing fields visible (data integrity) ----------
+    # Every audited game carries missing_fields, filled in by consensus.merge_sources: the
+    # names of detail fields (xG, shots, possession) that NO agreeing source could provide.
+    # They stay None in the maths - surfacing them is how "we did not know this" stays visible.
     missing = sorted({f for g in (home_games + away_games)
-                      if str(g.get("source", "")).startswith("api-football")
+                      if str(g.get("source", "")).startswith(("consensus", "api-football"))
                       for f in (g.get("missing_fields") or [])})
     if missing:
-        notes.append("missing API fields: " + ", ".join(missing))
+        notes.append("missing fields: " + ", ".join(missing))
+
+    # Fields exactly ONE source supplied. They are used (throwing away real numbers would be
+    # wasteful) but they are announced, because "one model remembered this" is weaker evidence
+    # than "two models agreed" - and the user deserves to know which one they are looking at.
+    unconfirmed = sorted({f for g in (home_games + away_games)
+                          for f in (g.get("unconfirmed_fields") or [])})
+    if unconfirmed:
+        notes.append("single-source fields: " + ", ".join(unconfirmed))
 
     # ---------- Safety check 2: volatility ----------
     # Unpredictable goal output (std > 1.5) costs a flat 1.0 of confidence.
@@ -515,10 +551,12 @@ def predict_v4_3(home_games, away_games, home_team, away_team, bankroll=1000, le
         diff += 0.7
 
     # ---------- Verified or not? ----------
-    # Only fully-verified API-Football data counts as verified; everything else (LLM,
-    # hallucinated, synthetic, partial) is AI-mode. `any(... for g in ...)` is True if
-    # even ONE game is not sourced 'api-football-verified'.
-    is_unverified = any(g.get("source") != "api-football-verified" for g in (home_games + away_games))
+    # "Verified" has one meaning: every game on both sides is consensus-verified (models and
+    # the open-data anchor agree). `any(...)` is True if even ONE game is weaker - and a form
+    # list is only as strong as its weakest game. Legacy labels stay in the set so historical
+    # log rows keep scoring the same way.
+    is_unverified = any(str(g.get("source", "")) not in VERIFIED_SOURCE_LABELS
+                        for g in (home_games + away_games))
 
     # ---------- Turn the number into a decision ----------
     # The thresholds are the model's confidence bands. |diff| >= 5 is a strong (SURE)
