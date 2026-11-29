@@ -108,10 +108,13 @@ Verifier knobs (env vars):
 Model lists (env-overridable, comma-separated, in preference order):
 
     GROQ_MODELS="openai/gpt-oss-120b,openai/gpt-oss-20b"
-    GEMINI_MODELS="gemini-flash-latest,gemini-flash-lite-latest"
+    GEMINI_MODELS="gemini-3.8-flash,gemini-3.5-flash-lite"
 
-The previous IDs (`llama-3.3-70b-versatile`, `llama-3.1-8b-instant`, `gemini-2.5-*`) were
-retired upstream in 2026 and returned HTTP 404 - which is what started the chain that ended in
+These are pinned on purpose: the free-tier Gemini pair is `gemini-3.8-flash` (primary) then
+`gemini-3.5-flash-lite` (larger quota, used when the primary is rate-limited). Pinned IDs keep
+a run reproducible, and a retired ID now fails loudly with the model name instead of silently.
+The older IDs (`llama-3.3-70b-versatile`, `llama-3.1-8b-instant`, `gemini-2.5-*`) were retired
+upstream in 2026 and returned HTTP 404 - which is what started the chain that ended in
 fabricated numbers.
 
 ### Local (your PC):
@@ -129,7 +132,7 @@ streamlit run app.py
 
 ### Safety:
 - Recalled (LLM) data is never shown as verified and never takes a full stake
-- Cloud LLM chain: **Ollama (local) -> Groq (openai/gpt-oss-120b -> openai/gpt-oss-20b) -> Gemini Flash (gemini-flash-latest -> gemini-flash-lite-latest)**, used for explanations and (optionally) fixture listing. Add `GOOGLE_API_KEY` (or `GEMINI_API_KEY`, an AIza... key from Google AI Studio) to secrets so Gemini takes over automatically when Groq fails or exhausts its free tier (HTTP 429). Gemini Flash models are free with daily quotas (429 / RESOURCE_EXHAUSTED when exhausted, resets daily)
+- Cloud LLM chain: **Ollama (local) -> Groq (openai/gpt-oss-120b -> openai/gpt-oss-20b) -> Gemini Flash (gemini-3.8-flash -> gemini-3.5-flash-lite)**, used for explanations and (optionally) fixture listing. Add `GOOGLE_API_KEY` (or `GEMINI_API_KEY`, an AIza... key from Google AI Studio) to secrets so Gemini takes over automatically when Groq fails or exhausts its free tier (HTTP 429). Gemini Flash models are free with daily quotas (429 / RESOURCE_EXHAUSTED when exhausted, resets daily)
 - Groq free tier is exhaustible per model/org (HTTP 429, resets 00:00 UTC). The app falls back to a smaller model on 429 and shows a clear quota message; run Ollama locally for unlimited AI-mode
 - API-Football VERIFIED = 2% SURE
 - No verified data = no prediction, 0% stake - bankroll protected

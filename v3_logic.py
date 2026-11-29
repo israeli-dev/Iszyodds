@@ -56,7 +56,9 @@ from datetime import datetime, timedelta
 # v4.5.0 = LLM-as-verifier: the model RECALLS real matches (it may abstain) and the verifier
 #          audits them; recalled picks carry a visible evidence badge and a capped stake.
 #          Fabricated random data is no longer part of the prediction chain at all.
-MODEL_VERSION = "v4.5.0"
+# v4.5.1 = pinned the free-tier LLM models (Gemini gemini-3.8-flash -> gemini-3.5-flash-lite);
+#          a retired model ID now fails loudly by name instead of silently.
+MODEL_VERSION = "v4.5.1"
 
 
 class DataQualityError(ValueError):

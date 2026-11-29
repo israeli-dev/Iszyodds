@@ -841,11 +841,18 @@ def _groq_chat(messages, groq_key, max_tokens, temperature=0.5, top_p=None):
 # Gemini is the second cloud provider. It exists purely as a fallback, so the app keeps
 # working when Groq's free tier is exhausted. The model list works the same way: try each
 # in order until one has quota left.
-# FIXED v4.4.1: the gemini-2.5-* IDs now return 404 "no longer available to new users"
-# (Google deprecated the 2.5 line on 2 Nov 2026). The "-latest" aliases always point at a
-# current model, so the next retirement will not silently break the app.
-# Override with the GEMINI_MODELS env var (comma-separated, preference order).
-GEMINI_MODELS = _env_list("GEMINI_MODELS", ["gemini-flash-latest", "gemini-flash-lite-latest"])
+# Pinned to the free-tier Flash pair (v4.5.1), tried in this order:
+#   gemini-3.8-flash       - stronger, still free with a daily quota
+#   gemini-3.5-flash-lite  - lighter fallback with a larger free quota
+# Both are FREE API-tier models; "-lite" simply costs fewer quota units, so it is the
+# sensible second attempt when the bigger one is rate-limited.
+#
+# Pinned IDs are deliberate: the old "-latest" aliases proved unpredictable (an alias can be
+# repointed mid-session, so a run is not reproducible and a "model" in the logs is ambiguous).
+# Trade-off: pinned IDs eventually retire, so the failure is made visible instead of silent -
+# _gemini_chat() reports HTTP 404 with the model name, and GEMINI_MODELS overrides the list
+# without touching code.
+GEMINI_MODELS = _env_list("GEMINI_MODELS", ["gemini-3.8-flash", "gemini-3.5-flash-lite"])
 GEMINI_LIMIT_HINT = ("Gemini free-tier quota exhausted (HTTP 429 / RESOURCE_EXHAUSTED) - resets daily; "
                      "trying the next Flash model, Groq, or local Ollama")
 
@@ -917,7 +924,13 @@ def _gemini_chat(messages, gemini_key, max_tokens, temperature=0.5, top_p=None):
             if r.status_code == 429 or "resource_exhausted" in low or "quota" in low:
                 last = f"gemini HTTP {r.status_code} on {model} - {GEMINI_LIMIT_HINT}"
                 continue
-            last = f"gemini HTTP {r.status_code} on {model}: {body}"
+            if r.status_code == 404:
+                # Retired or unavailable to this key: name the model so the fix is obvious
+                # (update GEMINI_MODELS, or set the env var on the host).
+                last = (f"gemini model '{model}' unavailable (HTTP 404): {body[:120]} - "
+                        f"update GEMINI_MODELS to a current Flash model")
+            else:
+                last = f"gemini HTTP {r.status_code} on {model}: {body}"
         except Exception as e:
             last = f"gemini error on {model}: {e}"
     return None, last
