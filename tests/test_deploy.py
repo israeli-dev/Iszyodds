@@ -27,7 +27,10 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-LOCAL_MODULES = {"v3_logic", "data_fetcher_v4_3_2"}
+# Modules that live IN THIS REPOSITORY. They are imported like third-party packages but are
+# not installed from PyPI, so the requirements check must skip them (v5.0.0 added sources.py
+# and consensus.py; listing them here is what keeps the dependency guard honest).
+LOCAL_MODULES = {"v3_logic", "data_fetcher_v4_3_2", "sources", "consensus"}
 FAILED: list[str] = []
 
 
@@ -98,21 +101,43 @@ def main() -> int:
 
     print("\n=== 2. every third-party import is in requirements.txt ===")
     declared = declared_requirements()
-    for fname in ("app.py", "v3_logic.py", "data_fetcher_v4_3_2.py"):
+    for fname in ("app.py", "v3_logic.py", "data_fetcher_v4_3_2.py", "sources.py", "consensus.py"):
         for mod in sorted(third_party_modules(ROOT / fname)):
             check(mod.lower() in declared,
                   f"{fname}: '{mod}' declared in requirements.txt"
                   if mod.lower() in declared
                   else f"{fname}: '{mod}' is imported but MISSING from requirements.txt")
 
-    print("\n=== 3. modules import cleanly together ===")
+    print("\n=== 3. no football-website API key or client (v5.0.0) ===")
+    # The whole point of v5.0.0: the project runs on free open data plus multi-model recall.
+    # A stray API-Football key, header or base URL anywhere means the removal regressed.
+    api_football_markers = ("x-apisports-key", "api-sports.io", "API_FOOTBALL_KEY")
+    for fname in ("app.py", "v3_logic.py", "data_fetcher_v4_3_2.py", "sources.py", "consensus.py"):
+        text = (ROOT / fname).read_text(encoding="utf-8")
+        hits = [m for m in api_football_markers if m in text]
+        check(not hits,
+              f"{fname}: no API-Football key/client"
+              if not hits else f"{fname}: still references API-Football {hits}")
+
+    print("\n=== 4. modules import cleanly together ===")
     sys.path.insert(0, str(ROOT))
     try:
         import v3_logic  # noqa: F401
         import data_fetcher_v4_3_2  # noqa: F401
+        import sources  # noqa: F401
+        import consensus  # noqa: F401
         check(hasattr(v3_logic, "MODEL_VERSION"), f"v3_logic imports (version {v3_logic.MODEL_VERSION})")
         check(hasattr(v3_logic, "data_confidence"), "v3_logic exposes data_confidence()")
         check(hasattr(v3_logic, "DataQualityError"), "v3_logic exposes DataQualityError")
+        check(callable(getattr(sources, "fetch_fixtures_date", None)), "sources exposes fetch_fixtures_date()")
+        check(callable(getattr(sources, "result_anchor", None)), "sources exposes result_anchor()")
+        check(callable(getattr(consensus, "merge_sources", None)), "consensus exposes merge_sources()")
+        check(data_fetcher_v4_3_2.VERIFIED_SOURCES.keys() == {"football-data", "thesportsdb"},
+              "VERIFIED_SOURCES lists the two free open-data providers")
+        # The three-level trust ladder must map to three distinct labels.
+        ladder = [v3_logic.data_confidence([{"source": s}]) for s in
+                  ("consensus-verified", "consensus-checked", "consensus-single")]
+        check(len(set(ladder)) == 3, f"data_confidence() reports 3 distinct levels {ladder}")
     except Exception as exc:  # pragma: no cover - reported as a failure below
         check(False, f"importing the modules raised {type(exc).__name__}: {exc}")
 
