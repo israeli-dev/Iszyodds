@@ -17,21 +17,40 @@ Key idea to keep in mind: every game dict carries a `source` label
 (`api-football-verified` → `api-football-partial` → `llm-hallucinated` → `synthetic-fallback`).
 Only the first is ever presented as verified, and that label is what drives the stake size.
 
-## Data sources (v4.4.1) - verified data or no prediction
+## Data sources (v4.5.0) - verified data, or audited recall, or no prediction
 
-The old **Strict / Lenient toggle has been removed**. It never did anything useful: "Strict"
-could not run without an active API-Football account, and "Lenient" only appeared to work by
-falling through to **fabricated random data** - which is how a team in good form (Bournemouth)
-was shown a false "form collapse" warning.
+**There is no mode toggle any more.** A single fixed chain runs on every request:
 
-The rule is now singular and honest:
+| # | Stage | What it is | How it is labelled |
+| --- | --- | --- | --- |
+| 1 | **API-Football** | factual provider data, used whenever a key works | `verified` |
+| 2 | **LLM recall** | the model recalls real matches; the **verifier** audits them | `recalled + cross-checked` / `recalled (unverified)` |
+| 3 | **nothing** | no trustworthy data available | *"no verified data, no prediction"* |
 
-- A **verified provider** returns the stats → a prediction is made and labelled with its source.
-- No verified data → **no prediction is made** and the page says why (provider error, quota,
-  suspended account). Nothing is invented to fill the gap.
+Fabricated random data is **no longer part of the prediction chain** - it was the cause of the
+false "Bournemouth form collapse" warning - so no switch can turn a guess into a pick.
 
-Fabricated data is structurally unable to produce a safety warning: inventing a *risk* is worse
-than inventing a number. Sources and models are configurable constants (see below).
+### How the LLM is used as a verifier (and what it cannot do)
+
+The model's job changed from *invent plausible numbers* to **recall real matches, or abstain**:
+
+- The prompt now demands recall, allows `null` for anything it does not know, and offers an
+  explicit escape: `{"error": "INSUFFICIENT_KNOWLEDGE"}`. Refusing is a success.
+- The parser **keeps unknowns as `null`** (never substitutes a default), drops games with no
+  result, no date, a date at/after kickoff, or `confidence: "none"`.
+- `verify_llm_games()` then rejects anything physically impossible (SOT > shots, goals without
+  shots, xG/possession/Elo/rest outside plausible ranges).
+- **Cross-check:** when an independent anchor exists, a recalled result must agree with it or
+  the game is dropped. Two anchors are supported: a cross-provider statistic, and an optional
+  second model pass (`VERIFIER_SECOND_OPINION=1`).
+- **Confidence is capped by evidence.** A game with no anchor can never be "verified", no matter
+  what the model claims - it stays `recalled (unverified)`, is badged in the UI, and keeps the
+  capped stake.
+
+> **Honest limit:** an LLM cannot verify a fact out of nothing. Without a genuine anchor a
+> recalled score is still *unverified* - it is labelled and capped, not presented as fact. That
+> is the most an LLM-only data path can honestly offer; the API remains the only source that
+> may state a number as fact.
 
 ## Stage 1 - every prediction is bound to a real fixture
 Selected fixture's **ID, league, kickoff in UTC and Africa/Lagos (WAT), status** are shown with the
@@ -57,7 +76,7 @@ When API data exists, else last-5 only. SOT weighting, xG overperformance penalt
 opponent-adjusted Elo, home bonus 1.5, threshold 5.0 for SURE. Unreproducible accuracy claims removed -
 measure real accuracy with the Backtest tab.
 
-Chain: API-Football VERIFIED → football-data.org / TheSportsDB (cross-check) → otherwise NO prediction
+Chain: API-Football VERIFIED → LLM recall audited by the verifier → NO prediction
 
 ## Live match sources (no more hardcoded lists; works on any day)
 
@@ -80,6 +99,11 @@ to an LLM (the exact failure mode behind the false form warning).
 | `api-football` | API-Football | fixtures, results, per-match stats (shots, possession, passes, xG) | ~100 req/day |
 | `football-data` | football-data.org | fixtures, results, standings (top leagues) | 10 req/min |
 | `thesportsdb` | TheSportsDB | fixtures, teams, badges | generous |
+
+Verifier knobs (env vars):
+
+    VERIFIER_SECOND_OPINION=1    # ask a second model pass to cross-check recalled results
+    LLM_MIN_GAMES=3              # usable recalled games required before a prediction
 
 Model lists (env-overridable, comma-separated, in preference order):
 
@@ -104,7 +128,7 @@ streamlit run app.py
 3. Deploy - app auto-detects no Ollama, uses Groq Cloud + API-Football VERIFIED
 
 ### Safety:
-- Estimated/fabricated data is never staked and never shown as verified
+- Recalled (LLM) data is never shown as verified and never takes a full stake
 - Cloud LLM chain: **Ollama (local) -> Groq (openai/gpt-oss-120b -> openai/gpt-oss-20b) -> Gemini Flash (gemini-flash-latest -> gemini-flash-lite-latest)**, used for explanations and (optionally) fixture listing. Add `GOOGLE_API_KEY` (or `GEMINI_API_KEY`, an AIza... key from Google AI Studio) to secrets so Gemini takes over automatically when Groq fails or exhausts its free tier (HTTP 429). Gemini Flash models are free with daily quotas (429 / RESOURCE_EXHAUSTED when exhausted, resets daily)
 - Groq free tier is exhaustible per model/org (HTTP 429, resets 00:00 UTC). The app falls back to a smaller model on 429 and shows a clear quota message; run Ollama locally for unlimited AI-mode
 - API-Football VERIFIED = 2% SURE
