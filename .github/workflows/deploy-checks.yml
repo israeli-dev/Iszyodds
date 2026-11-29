@@ -1,0 +1,33 @@
+name: deploy checks
+
+# Why this exists: a deployment once failed with
+#   ImportError: cannot import name 'DataQualityError' from 'v3_logic'
+# because app.py (new) ran against a stale v3_logic.py. These checks make that class of
+# failure impossible to merge: they run on every push and PR, and the deploy should be
+# gated on them.
+on:
+  push:
+  pull_request:
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install requirements
+        run: pip install -r requirements.txt
+
+      # Fails if app.py imports a name the local modules do not define (the exact
+      # production error), or imports a package that requirements.txt does not declare.
+      - name: Deployment guard (import surface + requirements)
+        run: python tests/test_deploy.py
+
+      # Real Streamlit execution: renders all six tabs. Catches runtime errors that a
+      # static import check cannot see.
+      - name: App smoke test (all tabs)
+        run: python tests/test_app.py

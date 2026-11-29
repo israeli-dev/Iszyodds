@@ -122,6 +122,26 @@ pip install -r requirements.txt --only-binary :all:
 ollama run llama3.2  # in separate terminal
 streamlit run app.py
 
+### Deployment checks (run these before you redeploy)
+
+    pip install -r requirements.txt
+    python tests/test_deploy.py    # imports line up + requirements declared
+    python tests/test_app.py       # the app really renders all six tabs
+
+`tests/test_deploy.py` exists because a deployment once failed with:
+
+    ImportError: cannot import name 'DataQualityError' from 'v3_logic'
+
+That traceback pointed at `app.py`, but the cause was **stale files in the deployment**:
+a new `app.py` running against an older `v3_logic.py`. The check fails the build instead of
+the app. Fixing a deployment that already shows this error:
+
+1. In Streamlit Cloud: **Reboot app** (or Manage app → Reboot). That is usually enough.
+2. Still failing? **Clear cache**, or delete and redeploy the app, so the whole repo is
+   re-cloned rather than reused.
+3. Confirm the deployed branch is `master` and that its head is `491a233` or later.
+4. `__pycache__/` is git-ignored, so stale bytecode is not the cause - it is stale files.
+
 ### Cloud (Vercel / Streamlit Cloud / Render):
 1. Push to GitHub
 2. Add secrets in dashboard:
