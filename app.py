@@ -36,7 +36,7 @@ import json
 import streamlit as st
 import pathlib
 from datetime import date, timedelta
-from v3_logic import predict_v4_3, calculate_bankroll_stake_v4_3, parse_match_query, parse_day_query, parse_count, wants_prediction, pick_from_pred, MODEL_VERSION, DataQualityError
+from v3_logic import predict_v4_3, calculate_bankroll_stake_v4_3, parse_match_query, parse_day_query, parse_count, wants_prediction, pick_from_pred, MODEL_VERSION, DataQualityError, data_confidence
 from data_fetcher_v4_3_2 import (
     fetch_team_data, fetch_v4_3_stats, load_team_cache, fetch_top_5_safe_matches, DEMO_MATCHES,
     log_prediction, log_prediction_v2, log_flagged_match,
@@ -87,24 +87,27 @@ with st.sidebar:
 
     st.divider()
 
-    # ---------- REMOVED: the "Strict / Lenient" data-source toggle ----------
-    # It is gone by design (v4.4.1). The toggle never actually switched anything useful:
-    #   * "Strict" could not work without an API-Football account (yours is suspended), so it
-    #     only ever showed FLAGGED / 0% stake.
-    #   * "Lenient" stayed "working" only by falling through to fabricated random data.
-    # Which is why the false "form collapse" warning happened at all.
-    # A single, honest rule replaces it: use real data when a provider answers; otherwise say
-    # so and refuse to bet. No switch can turn a guess into a prediction - see the
-    # "Verified / estimated" panel below for the source used on every run.
-    mode = "strict"      # the engine always demands genuine data now
-    lenient = False      # AI-mode downgrading no longer exists as a user choice
+    # ---------- no user-facing mode toggle (v4.5.0) ----------
+    # There is a single fixed chain, applied to every request:
+    #   1. API-Football        - factual, used whenever a key works
+    #   2. LLM recall          - the model recalls real matches, audited by the verifier
+    #   3. nothing             - "no verified data, no prediction"
+    # Fabricated random data is no longer part of the chain, so no switch can turn a guess
+    # into a pick. What replaces the toggle is full disclosure: every result states which
+    # of those three levels it came from.
+    mode = "lenient"     # allow the audited LLM path after the API
+    lenient = True
 
     with st.expander("🔎 Where the data comes from", expanded=False):
         st.markdown(
-            "Every pick is labelled with the source it was built from:\n"
-            "- **verified** - a real provider returned the stats (see the list below)\n"
-            "- **estimated** - no real data was available, so **no bet is made**\n\n"
-            "**Verified sources (machine-readable APIs, not scraped websites):**"
+            "Every pick states the evidence behind it, strongest first:\n"
+            "1. **verified** - API-Football returned the stats\n"
+            "2. **recalled + cross-checked** - the model recalled the matches and an "
+            "independent check agreed on the results\n"
+            "3. **recalled (unverified)** - the model recalled them but nothing could "
+            "confirm them; confidence is capped\n"
+            "4. no data -> **no prediction** (nothing is invented)\n\n"
+            "**Provider order:**"
         )
         for _sid, _info in VERIFIED_SOURCES.items():
             st.markdown(f"- **{_info['name']}** - {_info['good_for']} _({_info['free_tier']} free)_")
@@ -159,6 +162,8 @@ def run_prediction(home, away, games_played, use_llm, fixture=None):
             st.error(
                 f"**No verified data, so no prediction was made** (this is the intended "
                 f"behaviour, not a failure).\n\n"
+                f"The API was tried first, then the model was asked to recall real matches; "
+                f"neither produced enough trustworthy data.\n\n"
                 f"**{home} (home):** {hs_src}\n\n**{away} (away):** {aw_src}\n\n"
                 f"Nothing was invented to fill the gap - a guess is never shown as a pick."
             )
@@ -206,10 +211,16 @@ def run_prediction(home, away, games_played, use_llm, fixture=None):
         if "FLAGGED" in status or "AVOID" in status:
             log_flagged_match(f"{home} vs {away}" + (f" (fixture {fixture_id})" if fixture_id else ""), "both", games_played, final_pred, f"{hs_src} | {aw_src}", status)
 
-        # hallucination badge - estimates are never presented as verified
-        src_all = f"{hs_src} | {aw_src}".upper()  # look for the honesty labels
-        hallucinated = ("HALLUCINATED" in src_all) or ("SYNTHETIC" in src_all)  # estimated data?
-        badge = " ⚠️ AI-mode (estimated data)" if hallucinated else ""  # shown next to the pick
+        # Evidence badge - a recalled (LLM) pick must never look like a verified one.
+        # data_confidence() inspects the per-game "source" labels actually used.
+        confidence = data_confidence(h_form + a_form)
+        badge = {
+            "verified": " ✅ verified data",
+            "recalled+cross-checked": " 🧠 recalled + cross-checked",
+            "recalled (unverified)": " 🧠 recalled (unverified - no independent check)",
+            "partial": " ⚠️ partial data",
+            "fabricated": " ⚠️ fabricated data",
+        }.get(confidence, "")  # shown next to the pick
 
         if fixture:
             st.write(f"📌 **Fixture #{fixture_id}** — {league_name} — kickoff **{kick_utc} UTC** — **{kick_local}** (Lagos) — status {fixture.get('status')}"

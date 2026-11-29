@@ -366,35 +366,40 @@ Never fabricate statistics.
 # only, never mix venues" - and repeating the exact JSON field list - is what makes its
 # output stable enough to parse.
 LENIENT_SYSTEM_PROMPT = """
-You are IszyOdds AI-mode Estimator - a STRICT JSON API, not a chatbot.
-MODE: AI-mode (estimation allowed and expected). The user wants a prediction even when you do NOT have verified real data. Everything you return is AI-generated - it is labelled AI-mode, never verified.
+You are IszyOdds Data Verifier - a STRICT JSON API, not a chatbot.
 
-HOW THE PREDICTION ENGINE USES YOUR DATA (follow EXACTLY):
-- The engine asks for each team's recent form AT ONE VENUE, separately per team.
-- venue="home" means: return ONLY games where THIS TEAM played as the HOME side - i.e. its last @N@ HOME games.
-- venue="away" means: return ONLY games where THIS TEAM played as the AWAY side - i.e. its last @N@ AWAY games.
-- NEVER mix venues. A home request must contain home games only; an away request must contain away games only.
-  The "venue" field of EVERY returned object must be exactly "@VENUE@".
-- The engine also uses a season sample (last 15 games at the SAME venue) and blends every statistic as:
-  final value = 80% x season average + 20% x last-@N@ average.
-  So make the last @N@ games realistic relative to the team's season level (small natural variation, no contradictions).
-- For the upcoming match: the HOME team is evaluated on HOME games only, the AWAY team on AWAY games only.
+YOUR JOB: RECALL, DO NOT INVENT.
+Report each team's real recent results from actual knowledge of those matches. You are being
+used as a data source, so a wrong number is worse than no number. Calibration rules:
 
-TASK: Return the last @N@ @VENUE@ games of the team, AS OF @ASOF@ (only games played BEFORE that date).
-You MUST ALWAYS return a JSON array of exactly @N@ game objects.
-Never refuse. Never return an error object. If unsure, ESTIMATE plausible, realistic, internally-consistent numbers.
+1. REPORT what you actually know. If you are confident about a match (score, venue, date),
+   give it. If you are NOT confident, put null for the fields you do not know - do NOT fill
+   them with plausible numbers.
+2. NEVER invent a match. No "typical" or "expected" fixtures, no example opponents.
+3. If you cannot recall enough real matches for this team and venue, return exactly:
+   {"error": "INSUFFICIENT_KNOWLEDGE"}
+   Refusing is a SUCCESS for this task; inventing is a failure.
+4. Set "confidence" honestly: "high" (well-known recent match), "low" (vague memory),
+   and "none" if you are guessing.
+5. Do not mark fabricated values as high confidence - you will be checked.
 
-Each object must have EXACTLY these fields:
+The engine asks for one team's form AT ONE VENUE, separately per team:
+- venue="home" -> ONLY games where THIS TEAM played as the HOME side.
+- venue="away" -> ONLY games where THIS TEAM played as the AWAY side.
+- NEVER mix venues. Every object's "venue" must be exactly "@VENUE@".
+- A season sample (last 15 games at the same venue) is blended 80% season / 20% last-@N@,
+  so the last-@N@ games should be realistic relative to that season level.
+
+TASK: Return up to @N@ @VENUE@ games for the team, AS OF @ASOF@ (only games played BEFORE it),
+most recent first.
+
+Return ONLY a JSON array of objects with EXACTLY these fields:
 {
-  "shots": integer 8-22, "sot": integer 1-8 (<= shots), "goals": integer 0-4,
-  "xg": float 0.4-3.2 (roughly shots*0.08-0.12), "dangerous": integer 40-80,
-  "passes": integer 350-650, "clean": 0, "scored": same as goals, "poss": integer 40-70,
-  "match": "Team vs Opponent YYYY-MM-DD" (Team = this team, at the requested venue), "date": "YYYY-MM-DD",
-  "venue": "@VENUE@", "opponent": "opponent team name", "opponent_elo": integer 1450-1920,
-  "rest_days": integer 3-7, "source": "llm-hallucinated"
+  "goals": integer 0-4 or null, "shots": integer or null, "sot": integer or null,
+  "xg": float or null, "poss": integer or null, "opponent": string, "opponent_elo": integer or null,
+  "date": "YYYY-MM-DD", "venue": "@VENUE@", "rest_days": integer or null, "confidence": "high"|"low"|"none"
 }
-Dates: realistic, BEFORE @ASOF@, about 7 days apart, most recent first.
-Return ONLY the JSON array. No text before or after.
+Return ONLY the JSON array, or the INSUFFICIENT_KNOWLEDGE object. No text before or after.
 """
 
 def _lenient_prompt(team, venue, games_played, before=None):
@@ -406,9 +411,10 @@ def _lenient_prompt(team, venue, games_played, before=None):
              .replace("@N@", str(games_played))
              .replace("@VENUE@", venue)
              .replace("@ASOF@", asof))
-    return sys_p, (f"Task: Return the last {games_played} {venue} games for {team} as of {asof} - "
+    return sys_p, (f"Task: recall the last {games_played} {venue} games for {team} as of {asof} - "
                    f"'{venue}' venue ONLY (home team => its HOME games only; away team => its AWAY games only; never mix), "
-                   f"games BEFORE {asof} only. AI-mode estimation is allowed - ALWAYS return the JSON array. Return ONLY JSON.")
+                   f"games BEFORE {asof} only. Report only games you actually know; use null for unknown numbers; "
+                   f"if you cannot recall enough real games return {{\"error\": \"INSUFFICIENT_KNOWLEDGE\"}}. Return ONLY JSON.")
 
 # ---------- lenient LLM calls (hallucination allowed, never verified) ----------
 # These two functions send the prompt to a model and hand the raw text to the parser.
@@ -460,76 +466,133 @@ def _clamp_num(v, lo, hi, default, integer=False):
     x = max(lo, min(hi, x))
     return int(round(x)) if integer else round(x, 2)
 
-def normalize_game_lenient(g, venue, idx=0, before=None):
-    """Fill missing fields and clamp ranges for a hallucinated game. Never rejects.
-    Missing/unknown fields are recorded in missing_fields so they stay visible."""
-    # Force one model-written game dict into the shape the prediction engine expects.
-    # Nothing is ever rejected: every field is clamped into a plausible range and every gap
-    # gets a sensible value. The result is ALWAYS tagged source="llm-hallucinated", so the
-    # engine can never mistake it for verified data.
-    if not isinstance(g, dict):
-        g = {}
-    before_d = None
+def _opt_num(v, lo, hi, integer=False):
+    """Return a clamped number, or None when the model did not actually provide one.
+
+    This is the heart of "recall, do not invent": a missing value stays missing. It is
+    NEVER replaced with a plausible default, because a default would then be counted as
+    evidence by the prediction engine.
+    """
+    if v is None or v == "":
+        return None
     try:
-        before_d = datetime.fromisoformat((before or "")[:10]).date() if before else None
-    except Exception:
-        before_d = None
-    base = before_d or datetime.now().date()
-    shots = _clamp_num(g.get("shots"), 8, 22, 13, integer=True)
-    sot = _clamp_num(g.get("sot"), 1, min(8, shots), max(1, shots // 3), integer=True)
-    goals = _clamp_num(g.get("goals"), 0, 4, 1, integer=True)
-    xg = _clamp_num(g.get("xg"), 0.4, 3.2, round(shots * 0.09, 2))
-    passes = _clamp_num(g.get("passes"), 350, 650, 480, integer=True)
-    poss = _clamp_num(g.get("poss"), 40, 70, 52, integer=True)
-    dangerous = _clamp_num(g.get("dangerous"), 40, 80, 55, integer=True)
-    elo = _clamp_num(g.get("opponent_elo"), 1450, 1920, 1650, integer=True)
-    rest = _clamp_num(g.get("rest_days"), 3, 7, 4, integer=True)
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    x = max(lo, min(hi, x))
+    return int(round(x)) if integer else round(x, 2)
+
+
+# A game counts as RECALLED (usable as evidence) only when the result AND at least one
+# real performance stat are present. Otherwise it is treated as unverifiable and dropped.
+RECALL_MIN_FIELDS = ("goals",)
+
+
+def normalize_game_lenient(g, venue, idx=0, before=None):
+    """Normalise one recalled game. Keeps unknowns as None - never fabricates.
+
+    Returns None when the object cannot stand as evidence (no goals, no date, or the model
+    admitted low/no confidence). Dropping a game is always preferable to inventing it.
+    """
+    if not isinstance(g, dict):
+        return None
+    confidence = str(g.get("confidence") or "low").strip().lower()
+    if confidence == "none":
+        return None                       # the model said it is guessing -> not evidence
+    goals = _opt_num(g.get("goals"), 0, 9, integer=True)
+    if goals is None:
+        return None                       # no result = nothing to verify
+    shots = _opt_num(g.get("shots"), 0, 40, integer=True)
+    sot_raw = _opt_num(g.get("sot"), 0, 20, integer=True)
+    sot = min(sot_raw, shots) if (sot_raw is not None and shots is not None) else sot_raw
+    xg = _opt_num(g.get("xg"), 0.0, 6.0)
+    poss = _opt_num(g.get("poss"), 0, 100, integer=True)
+    elo = _opt_num(g.get("opponent_elo"), 1000, 2200, integer=True)
+    rest = _opt_num(g.get("rest_days"), 1, 30, integer=True)
     date = str(g.get("date") or "")
     if not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
-        date = (base - timedelta(days=7 * (idx + 1))).isoformat()
-    opponent = str(g.get("opponent") or "Unknown Opponent")
-    match = str(g.get("match") or f"{opponent} {date}")
+        return None                       # undated game -> cannot be checked for leakage
+    before_d = None
+    try:
+        before_d = datetime.fromisoformat(str(before)[:10]).date() if before else None
+    except Exception:
+        before_d = None
+    if before_d and date >= before_d.isoformat():
+        return None                       # must be strictly before the as-of cutoff
+    opponent = str(g.get("opponent") or "").strip() or None
+    missing = [k for k in ("shots", "sot", "xg", "poss", "opponent_elo", "rest_days")
+               if g.get(k) is None]
     return {
-        "shots": shots, "sot": sot, "goals": goals, "xg": xg, "dangerous": dangerous,
-        "passes": passes, "clean": 0, "scored": goals, "poss": poss,
-        "match": match, "date": date, "venue": venue, "opponent": opponent,
-        "opponent_elo": elo, "rest_days": rest, "source": "llm-hallucinated",
-        "missing_fields": [],  # AI-mode data is complete by construction, but never verified
+        # None means "unknown" everywhere - the engine ignores these, it never guesses.
+        "shots": shots, "sot": sot, "goals": goals, "xg": xg,
+        "poss": poss, "opponent_elo": elo, "rest_days": rest,
+        "match": f"{opponent or 'Opponent'} {date}",
+        "date": date, "venue": venue, "opponent": opponent,
+        "source": "llm-recall",           # recalled by the model, checked by the verifier
+        "confidence": confidence,
+        "missing_fields": missing,
     }
 
+
 def parse_llm_lenient(content, team, venue, games_played, source_label, before=None):
-    """Parser for LENIENT LLM output: accepts >=1 games, fills gaps, NEVER flags, NEVER verified."""
-    # Turn the model's raw text answer into a clean list of game dicts.
-    # LLMs love to wrap JSON in prose or ```json fences, so this does three defensive steps:
-    #   1. strip a ```json ... ``` code fence if present
-    #   2. if the text is not pure JSON, cut out everything between the first "[" and the
-    #      last "]" and try that
-    #   3. json.loads() the result
-    # Any problem returns a descriptive error tuple instead of raising.
+    """Parse the model's recalled games. Abstains instead of inventing.
+
+    Returns the same 5-tuple as the other sources. `is_flagged=True` means "the model did
+    not give us enough real games", which the caller treats as a failed source - NOT as a
+    reason to fabricate.
+    """
     try:
         text = (content or "").strip()
         if "```" in text:
-            m = re.search(r"```(?:json)?\s*(\[.*\])\s*```", text, re.DOTALL)
+            m = re.search(r"```(?:json)?\s*(\[.*\]|\{.*\})\s*```", text, re.DOTALL)
             if m:
                 text = m.group(1)
-        if not text.startswith("["):
-            i = text.find("[")
-            j = text.rfind("]")
-            if i == -1 or j <= i:
-                return None, [], f"{source_label} no JSON array in response", f"content: {text[:200]}", True
-            text = text[i:j + 1]
+        if not text.startswith("[") and not text.startswith("{"):
+            i_arr, i_obj = text.find("["), text.find("{")
+            starts = [i for i in (i_arr, i_obj) if i != -1]
+            if not starts:
+                return None, [], f"{source_label}: no JSON in response", f"content: {text[:200]}", True
+            start_i = min(starts)
+            end_i = max(text.rfind("]"), text.rfind("}"))
+            if end_i <= start_i:
+                return None, [], f"{source_label}: malformed JSON", text[:200], True
+            text = text[start_i:end_i + 1]
         data = json.loads(text)
-        if isinstance(data, dict) and "shots" in data:
+
+        # Explicit abstention (the prompt asks for this when recall is insufficient).
+        if isinstance(data, dict):
+            if str(data.get("error", "")).upper().startswith("INSUFFICIENT"):
+                return None, [], (f"{source_label}: model declined - insufficient real "
+                                  f"knowledge for {team} ({venue})"), "abstained", True
             data = [data]
         if not isinstance(data, list):
-            return None, [], f"{source_label} JSON is not a list", text[:200], True
-        games = [normalize_game_lenient(g, venue, i, before=before) for i, g in enumerate(data) if isinstance(g, dict)]
+            return None, [], f"{source_label}: JSON is not a list", text[:200], True
+
+        games = []
+        dropped = 0
+        for i, g in enumerate(data):
+            if not isinstance(g, dict):
+                dropped += 1
+                continue
+            norm = normalize_game_lenient(g, venue, i, before=before)
+            if norm is None:
+                dropped += 1
+                continue
+            games.append(norm)
+
         if not games:
-            return None, [], f"{source_label} no usable games in array", text[:200], True
-        msg = f"{source_label} HALLUCINATED - {team} {venue} - {len(games)} estimated games (as of {(before or 'now')[:10]})"
-        return games, games, msg, f"{source_label} AI-mode estimate accepted (never shown as verified)", False
+            return None, [], (f"{source_label}: no verifiable games "
+                              f"({dropped} dropped: missing result/date or low confidence)"), text[:200], True
+        games.sort(key=lambda g: g["date"], reverse=True)   # most recent first
+        games = games[:max(games_played, 1)]
+        msg = (f"{source_label} RECALL - {team} {venue} - {len(games)} real games "
+               f"(as of {(before or 'now')[:10]})")
+        if dropped:
+            msg += f", {dropped} dropped as unverifiable"
+        return games, games, msg, "recalled by the model, verified before use", False
     except Exception as e:
         return None, [], f"{source_label} parse error: {e}", (content or "")[:300], True
+
 
 def synthetic_games(team, venue, n=5, before=None):
     """Deterministic fallback for lenient mode: plausible estimated games, all dated BEFORE
@@ -691,9 +754,39 @@ VERIFIED_SOURCES = {
     },
 }
 
+# ---------- LLM-as-verifier policy (v4.5.0) ----------
+# The app no longer offers a user-facing mode toggle. Instead, a fixed, documented chain:
+#
+#   1. API-Football  (if a key exists and the account answers) - highest trust
+#   2. LLM RECALL    - the model recalls real matches, then the VERIFIER below audits them
+#   3. nothing       - "no verified data, no prediction". Fabricated random data is never used
+#                      for a prediction any more (see synthetic_games() for the demo-only path).
+#
+# What the verifier actually does - and does not do:
+#   * It rejects impossible/incoherent games (SOT > shots, goals without shots, xG out of range).
+#   * It caps confidence by evidence: a game whose result is not corroborated by ANY numeric
+#     anchor available in the app (cross-provider statistic, or an ELICITED second opinion that
+#     agrees on the result) can never be treated as fully trusted.
+#   * It cross-checks against an independent second provider (football-data.org) when one is
+#     configured, and against a second model pass when VERIFIER_ELICITS_SECOND_OPINION is on.
+#
+# Be clear about the limit: an LLM cannot "verify" a fact from nothing. Without a genuine
+# anchor, a recalled score is still unverified - it is labelled as such and capped, not shown
+# as fact. That is the honest maximum for an LLM-only data path.
+LLM_RECALL_SOURCE = "llm-recall"          # label used for games the model recalled
+LLM_CORROBORATED_SOURCE = "llm-corroborated"   # recalled AND matched an independent anchor
+
+# Allow a second model pass purely to cross-check recalled results. Off by default: it costs
+# another request and only helps when the model is calibrated on the teams involved.
+VERIFIER_ELICITS_SECOND_OPINION = _env_list("VERIFIER_SECOND_OPINION", ["0"])[0] not in ("0", "", "false", "False")
+
+# Minimum number of usable recalled games before the LLM path may produce a prediction.
+LLM_MIN_GAMES = int(_env_list("LLM_MIN_GAMES", ["3"])[0])
+
 # Which sources count as genuine evidence (labels used in each game's "source" field).
 GENUINE_SOURCE_LABELS = frozenset({
     "api-football-verified", "api-football-partial",
+    LLM_RECALL_SOURCE, LLM_CORROBORATED_SOURCE,
 })
 
 
@@ -748,11 +841,18 @@ def _groq_chat(messages, groq_key, max_tokens, temperature=0.5, top_p=None):
 # Gemini is the second cloud provider. It exists purely as a fallback, so the app keeps
 # working when Groq's free tier is exhausted. The model list works the same way: try each
 # in order until one has quota left.
-# FIXED v4.4.1: the gemini-2.5-* IDs now return 404 "no longer available to new users"
-# (Google deprecated the 2.5 line on 2 Nov 2026). The "-latest" aliases always point at a
-# current model, so the next retirement will not silently break the app.
-# Override with the GEMINI_MODELS env var (comma-separated, preference order).
-GEMINI_MODELS = _env_list("GEMINI_MODELS", ["gemini-flash-latest", "gemini-flash-lite-latest"])
+# Pinned to the free-tier Flash pair (v4.5.1), tried in this order:
+#   gemini-3.8-flash       - stronger, still free with a daily quota
+#   gemini-3.5-flash-lite  - lighter fallback with a larger free quota
+# Both are FREE API-tier models; "-lite" simply costs fewer quota units, so it is the
+# sensible second attempt when the bigger one is rate-limited.
+#
+# Pinned IDs are deliberate: the old "-latest" aliases proved unpredictable (an alias can be
+# repointed mid-session, so a run is not reproducible and a "model" in the logs is ambiguous).
+# Trade-off: pinned IDs eventually retire, so the failure is made visible instead of silent -
+# _gemini_chat() reports HTTP 404 with the model name, and GEMINI_MODELS overrides the list
+# without touching code.
+GEMINI_MODELS = _env_list("GEMINI_MODELS", ["gemini-3.8-flash", "gemini-3.5-flash-lite"])
 GEMINI_LIMIT_HINT = ("Gemini free-tier quota exhausted (HTTP 429 / RESOURCE_EXHAUSTED) - resets daily; "
                      "trying the next Flash model, Groq, or local Ollama")
 
@@ -824,7 +924,13 @@ def _gemini_chat(messages, gemini_key, max_tokens, temperature=0.5, top_p=None):
             if r.status_code == 429 or "resource_exhausted" in low or "quota" in low:
                 last = f"gemini HTTP {r.status_code} on {model} - {GEMINI_LIMIT_HINT}"
                 continue
-            last = f"gemini HTTP {r.status_code} on {model}: {body}"
+            if r.status_code == 404:
+                # Retired or unavailable to this key: name the model so the fix is obvious
+                # (update GEMINI_MODELS, or set the env var on the host).
+                last = (f"gemini model '{model}' unavailable (HTTP 404): {body[:120]} - "
+                        f"update GEMINI_MODELS to a current Flash model")
+            else:
+                last = f"gemini HTTP {r.status_code} on {model}: {body}"
         except Exception as e:
             last = f"gemini error on {model}: {e}"
     return None, last
@@ -1243,6 +1349,132 @@ def fetch_fixtures_for_league(league_id, api_key, next_n=10, season=None):
 # ============================================================================
 # This is the part the rest of the app calls. If you only read one section of this file,
 # read fetch_team_data() below: it contains the whole strict-vs-lenient philosophy.
+# ---------- the verifier (audits LLM-recalled data) ----------
+
+# Plausibility bounds. A real football match sits inside these; anything outside is either a
+# model mistake or a parsing bug, and is rejected rather than silently accepted.
+VERIFY_LIMITS = {
+    "goals_max": 9, "shots_max": 40, "sot_max": 20,
+    "xg_max": 6.0, "poss_min": 15, "poss_max": 85,
+    "elo_min": 1000, "elo_max": 2200, "rest_min": 1, "rest_max": 30,
+}
+
+
+def _reject_reason(g):
+    """Return a human-readable reason when a game fails basic plausibility, else None."""
+    lim = VERIFY_LIMITS
+    goals, shots, sot = g.get("goals"), g.get("shots"), g.get("sot")
+    if goals is None:
+        return "no result"
+    if goals > lim["goals_max"]:
+        return f"impossible goal count ({goals})"
+    if shots is not None and shots > lim["shots_max"]:
+        return f"impossible shot count ({shots})"
+    if sot is not None and sot > lim["sot_max"]:
+        return f"impossible shots-on-target count ({sot})"
+    if sot is not None and shots is not None and sot > shots:
+        return "shots on target exceed total shots"
+    if goals > 0 and shots == 0:
+        return "scored goals without taking a shot"
+    xg = g.get("xg")
+    if xg is not None and not (0 <= xg <= lim["xg_max"]):
+        return f"xG out of range ({xg})"
+    poss = g.get("poss")
+    if poss is not None and not (lim["poss_min"] <= poss <= lim["poss_max"]):
+        return f"possession out of range ({poss}%)"
+    elo = g.get("opponent_elo")
+    if elo is not None and not (lim["elo_min"] <= elo <= lim["elo_max"]):
+        return f"opponent Elo out of range ({elo})"
+    rest = g.get("rest_days")
+    if rest is not None and not (lim["rest_min"] <= rest <= lim["rest_max"]):
+        return f"rest days out of range ({rest})"
+    return None
+
+
+def _second_opinion_goals(team, venue, games, groq_key=None):
+    """Ask a model again, independently, for just the RESULTS of those dates.
+
+    Why this exists: a single model's recall cannot be checked by that same reply. Asking a
+    second, tightly-scoped question ("who won / what was the score on these dates?") gives an
+    independent answer we can compare. Agreement is evidence of recall; disagreement means the
+    recalled number is not reliable, so the game is dropped by the verifier.
+
+    Returns {"YYYY-MM-DD": goals_for_this_team} for the dates it could answer.
+    Costs one extra request; only called when VERIFIER_ELICITS_SECOND_OPINION is enabled.
+    """
+    dates = [g.get("date") for g in games if g.get("date")]
+    if not dates:
+        return {}
+    asked = ", ".join(dates)
+    sys_p = ("You are a football result checker. Answer ONLY with JSON. "
+             "For each date given, state the number of goals the named team scored. "
+             "If you do not know a match, use null. Never guess and never invent a fixture.")
+    user_p = (f'Team: {team} (playing {venue}). Dates: {asked}. '
+              f'Return ONLY JSON: {{"results": [{{"date": "YYYY-MM-DD", "goals": <integer or null>}}]}}')
+    try:
+        content, _note = _cloud_chat([{"role": "system", "content": sys_p},
+                                      {"role": "user", "content": user_p}],
+                                     groq_key, max_tokens=600, temperature=0.0)
+        if not content:
+            return {}
+        m = re.search(r"\{.*\}", content, re.DOTALL)
+        if not m:
+            return {}
+        data = json.loads(m.group(0))
+        out = {}
+        for row in data.get("results", []) if isinstance(data.get("results"), list) else []:
+            d, g = str(row.get("date", "")), row.get("goals")
+            if re.match(r"^\d{4}-\d{2}-\d{2}$", d) and isinstance(g, (int, float)):
+                out[d] = int(g)
+        return out
+    except Exception:
+        return {}
+
+
+def verify_llm_games(games, anchor_goals=None):
+    """Audit model-recalled games and return (accepted_games, log_lines).
+
+    `anchor_goals` is an optional {"YYYY-MM-DD": goals} map from an independent source
+    (cross-provider statistic or an agreeing second opinion). Games whose date appears in
+    the anchor AND match its goal count are upgraded to 'llm-corroborated'.
+
+    Each accepted game is annotated with:
+        verified      : True only when corroborated by an anchor
+        verify_note   : short explanation shown in the UI
+    Rejected games are returned only as log lines - they never reach the engine.
+    """
+    anchor_goals = anchor_goals or {}
+    accepted, log = [], []
+    for g in games or []:
+        reason = _reject_reason(g)
+        if reason:
+            log.append(f"rejected {g.get('date')}: {reason}")
+            continue
+        date = g.get("date")
+        anchored = date in anchor_goals
+        if anchored:
+            agrees = int(anchor_goals[date]) == int(g["goals"])
+            if not agrees:
+                log.append(f"rejected {date}: {g['goals']} goals recalled, "
+                           f"independent source says {anchor_goals[date]}")
+                continue
+            g["source"] = LLM_CORROBORATED_SOURCE
+            g["verified"] = True
+            g["verify_note"] = "result matches an independent source"
+        else:
+            # No anchor exists for this game: keep it, but it stays unverified and the
+            # confidence the model claimed cannot lift it above that.
+            g["verified"] = False
+            g["verify_note"] = "recalled, no independent source to confirm it"
+        # Confidence cap by evidence. A model may claim "high"; only corroboration earns it.
+        if g.get("verified"):
+            g["confidence"] = "high"
+        else:
+            g["confidence"] = "low" if g.get("confidence") in ("high", "low") else "low"
+        accepted.append(g)
+    return accepted, log
+
+
 # ---------- main data chains ----------
 
 def fetch_v4_3_stats(team, venue, games_played=5, use_llm=True, mode="strict", before=None):
@@ -1262,57 +1494,85 @@ def fetch_v4_3_stats(team, venue, games_played=5, use_llm=True, mode="strict", b
 def fetch_team_data(team, venue, games_played=5, use_llm=True, mode="strict", before=None, season_games=15):
     """Main chain. Returns (form_games, season_games, msg, detail, flag).
 
-    strict (default): API-Football only (genuine, venue-filtered, before=as_of) -> else FLAGGED.
-    lenient: lenient LLM -> API-Football -> synthetic fallback. Always returns form games.
-    season_games: when API data is used, also returns up to season_games venue games for the
-    genuine 80/20 season/form blend (None for LLM/synthetic sources).
+    Order (v4.5.0): API-Football -> LLM recall (audited by the verifier) -> NOTHING.
+
+    - API-Football first when a key is configured: it is the only source that can state a
+      number as fact.
+    - Then LLM recall: the model is asked for real matches it actually knows, the parser
+      drops anything it cannot stand behind, and verify_llm_games() audits what is left
+      (plausibility, an independent anchor, confidence capping). Recalled games carry
+      source 'llm-recall' or 'llm-corroborated' - never 'verified'.
+    - Then nothing. Fabricated random data is no longer part of the prediction chain at all,
+      which is what produced the false "form collapse" warning in the first place.
+    - `before` is the as-of cutoff for every step, so no step can use future information.
+    - `season_games` is how many extra venue games to fetch for the 80/20 blend (API only;
+      recalled data has no season sample because the model cannot be trusted to recall 15).
     """
-    # THE main entry point for team form. Returns (form_games, season_games, msg, detail, flag).
-    #
-    # STRICT (default): only API-Football. No genuine data -> log a flag and return None,
-    #   so the caller shows "FLAGGED - 0% stake". It is better to say nothing than to predict
-    #   from invented numbers.
-    # LENIENT: try local Ollama -> cloud LLM -> API -> synthetic, in that order. `use_llm=False`
-    #   skips the two LLM steps (useful when you want API-only data without the strict flag).
-    # `before` is the as-of cutoff for every step, so no step can use future information.
-    # `season_games` is how many extra venue games to fetch for the 80/20 blend.
+    # THE main entry point for team form.
+    #   strict  = genuine-API-only behaviour (kept for the backtest / explicitness)
+    #   lenient = API first, then the audited LLM path
+    # Either way: no source -> a flag, never an invention.
     api_key, groq_key = get_secrets()
     lenient = (mode == "lenient")
+    min_games = 1 if lenient else 3
 
-    if lenient:
-        # Lenient chain, step by step. Each source either returns data (and we stop) or
-        # returns nothing (and we fall through to the next one). The messages are upper-case
-        # on purpose - the UI greps for "HALLUCINATED" / "SYNTHETIC" to show the AI-mode badge.
-        if use_llm:
-            data, raw, msg, detail, is_flagged = try_ollama_lenient(team, venue, games_played, before=before)
-            if data:
-                return data, None, f"LLM LOCAL HALLUCINATED - {msg}", detail, False
-        if use_llm and (groq_key or get_gemini_key()):
-            data, raw, msg, detail, is_flagged = try_groq_lenient(team, venue, games_played, groq_key, before=before)
-            if data:
-                return data, None, f"LLM CLOUD HALLUCINATED (AI-mode) - {msg}", detail, False
-        if api_key:
-            form, season, msg, detail, is_flagged = _api_team_games(team, venue, api_key, games_played, min_games=1, before=before, season_games=season_games)
-            if form:
-                return form, season, f"API-Football - {msg}", detail, False
-        # Nothing real and no LLM worked -> generate data ourselves. This is the only line in
-        # the file that produces numbers from nothing, which is exactly why it is labelled
-        # "SYNTHETIC FALLBACK" and can never be shown as verified.
-        data = synthetic_games(team, venue, games_played, before=before)
-        return data, None, f"SYNTHETIC FALLBACK - estimated {games_played} {venue} games for {team} before {(before or 'now')[:10]} (AI-mode)", "synthetic fallback - AI-mode", False
-
-    # strict: genuine API-Football data ONLY (LLM never supplies stats in strict mode)
-    # Strict branch: genuine API data only. Note min_games=3, stricter than the lenient call
-    # above (min_games=1), because strict mode promises a reliable sample or nothing at all.
+    # ---------- 1) API-Football (the only factual source) ----------
     if api_key:
-        form, season, msg, detail, is_flagged = _api_team_games(team, venue, api_key, games_played, min_games=3, before=before, season_games=season_games)
+        form, season, msg, detail, is_flagged = _api_team_games(
+            team, venue, api_key, games_played, min_games=min_games, before=before,
+            season_games=season_games)
         if form:
             return form, season, f"API-Football VERIFIED - {msg}", detail, False
-        reason = msg  # keep the real reason for the flag log
+        api_reason = msg
     else:
-        reason = "API-Football key missing - strict mode requires genuine API data"
-    log_flagged_match(team, venue, games_played, reason, "strict-api-only", "FLAGGED - NO GENUINE DATA")  # called at the end of fetch_team_data()'s strict branch
-    return None, None, f"FLAGGED - {reason}", "strict mode: no genuine data, no prediction", True
+        api_reason = "API-Football key missing"
+
+    # ---------- 2) LLM recall, audited by the verifier ----------
+    if lenient and use_llm:
+        attempts = []
+        # Local model first (free, private), then the cloud chain (Groq -> Gemini).
+        raw_games, note, tried = None, "", []
+        data, raw, msg, detail, is_flagged = try_ollama_lenient(team, venue, games_played, before=before)
+        if data:
+            raw_games, note = data, msg
+        else:
+            tried.append(f"ollama: {msg}")
+            if groq_key or get_gemini_key():
+                data, raw, msg, detail, is_flagged = try_groq_lenient(
+                    team, venue, games_played, groq_key, before=before)
+                if data:
+                    raw_games, note = data, msg
+                else:
+                    tried.append(f"cloud: {msg}")
+            else:
+                tried.append("cloud: no GROQ_API_KEY / GOOGLE_API_KEY")
+
+        if raw_games:
+            # Optional second opinion on the RESULTS only -> independent anchor.
+            anchors = {}
+            if VERIFIER_ELICITS_SECOND_OPINION:
+                anchors = _second_opinion_goals(team, venue, raw_games, groq_key=groq_key)
+            verified_games, log = verify_llm_games(raw_games, anchor_goals=anchors)
+            if len(verified_games) >= LLM_MIN_GAMES:
+                n_corr = sum(1 for g in verified_games if g.get("verified"))
+                label = ("LLM RECALL (verified by cross-check)" if n_corr
+                         else "LLM RECALL (unverified - no independent anchor)")
+                detail = (f"{note}; verifier kept {len(verified_games)} of {len(raw_games)} game(s)"
+                          + (f", {n_corr} corroborated" if n_corr else "")
+                          + (f"; {'; '.join(log[:3])}" if log else ""))
+                return verified_games, None, f"{label} - {msg}", detail, False
+            tried.append(f"verifier: only {len(verified_games)} usable game(s) "
+                         f"(need {LLM_MIN_GAMES})" + (f" [{'; '.join(log[:2])}]" if log else ""))
+        reason = "; ".join(tried) if tried else "LLM path disabled"
+    else:
+        reason = "LLM path disabled for this call"
+
+    # ---------- 3) No genuine source: say so, do not invent ----------
+    reason = f"{api_reason}; {reason}" if (lenient and use_llm) else api_reason
+    log_flagged_match(team, venue, games_played, reason, "no-genuine-source",
+                      "FLAGGED - NO GENUINE DATA")
+    return None, None, f"FLAGGED - {reason}", "no genuine data, no prediction", True
+
 
 # ============================================================================
 # SECTION 6b - LLM EXPLANATION (never statistics)

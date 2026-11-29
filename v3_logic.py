@@ -51,10 +51,14 @@ from datetime import datetime, timedelta
 
 # The version string is shown in the UI and stored in every logged prediction, so you can
 # tell which model produced a historical row. Bump it whenever the engine changes.
-# v4.4.1 = bug-fix release: "last 3 games" now means the genuinely most recent three
-# (previously it read the three OLDEST, which inverted form warnings), and fabricated
-# (synthetic/synthetic-fallback) data can no longer trigger safety warnings.
-MODEL_VERSION = "v4.4.1"
+# v4.4.1 = "last 3 games" now means the genuinely most recent three (it previously read the
+#          three OLDEST, which inverted form warnings); fabricated data cannot trigger checks.
+# v4.5.0 = LLM-as-verifier: the model RECALLS real matches (it may abstain) and the verifier
+#          audits them; recalled picks carry a visible evidence badge and a capped stake.
+#          Fabricated random data is no longer part of the prediction chain at all.
+# v4.5.1 = pinned the free-tier LLM models (Gemini gemini-3.8-flash -> gemini-3.5-flash-lite);
+#          a retired model ID now fails loudly by name instead of silently.
+MODEL_VERSION = "v4.5.1"
 
 
 class DataQualityError(ValueError):
@@ -71,6 +75,30 @@ class DataQualityError(ValueError):
 # them, so no statistic derived from them is evidence. Safety checks are skipped for them.
 FABRICATED_SOURCES = frozenset({"synthetic-fallback", "synthetic"})
 SOLID_SOURCES = frozenset({"api-football-verified", "api-football-partial"})
+
+# Model-recalled games (audited by data_fetcher.verify_llm_games). They are evidence, but
+# NOT facts: "llm-corroborated" agreed with an independent anchor, "llm-recall" did not.
+LLM_SOURCES = frozenset({"llm-recall", "llm-corroborated"})
+
+
+def data_confidence(games):
+    """Describe how solid a form list is, in words the UI can show.
+
+    Returns one of: "verified", "recalled+cross-checked", "recalled (unverified)",
+    "partial", or "fabricated". Ordered from strongest to weakest evidence.
+    """
+    srcs = {str(g.get("source", "")) for g in (games or [])}
+    if not srcs:
+        return "none"
+    if srcs <= {"api-football-verified"}:
+        return "verified"
+    if srcs <= {"llm-corroborated"}:
+        return "recalled+cross-checked"
+    if srcs <= LLM_SOURCES:
+        return "recalled (unverified)"
+    if srcs & {"synthetic-fallback", "synthetic"}:
+        return "fabricated"
+    return "partial"
 
 
 def _is_fabricated(games):
@@ -522,6 +550,11 @@ def predict_v4_3(home_games, away_games, home_team, away_team, bankroll=1000, le
     # rewrite it to 0.5% and say why, in the same string the UI displays.
     if is_unverified and "SURE" in status:
         status = status.replace("2%", "0.5% - AI-mode (estimates never shown as verified)")
+    # State the evidence level in the status itself. An LLM-only pick must never look
+    # identical to a verified one, even though both may say "SURE".
+    confidence = data_confidence(home_games + away_games)
+    if confidence in ("recalled (unverified)", "recalled+cross-checked"):
+        status = status + f" | 🧠 data: {confidence}"
     # Attach every note collected above so nothing is hidden from the user.
     if notes:
         status = status + " | ⚠️ " + "; ".join(notes)
