@@ -641,12 +641,72 @@ def parse_llm_fixtures(content, date_str, source_label):
     except Exception as e:
         return None, f"{source_label} parse error: {e}"
 
-# Groq free-tier models, tried in order. Free tier is EXHAUSTIBLE per model and per org
-# (e.g. llama-3.3-70b-versatile: 30 RPM / 1,000 RPD / 12K TPM / 100K TPD, HTTP 429 when hit,
-# resets 00:00 UTC). Smaller models have much higher free caps, so fall back to them on 429.
-# A list (not a single model) is the key idea: if the big model is rate-limited we retry
-# with a smaller, cheaper one that has a larger free quota.
-GROQ_MODELS = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
+# ---------- configurable sources ----------
+# Everything that decides WHERE data comes from lives here, so it can be reviewed and
+# changed in one place (and overridden by env vars on a host without editing code).
+import os as _os
+
+
+def _env_list(name, default):
+    """Read a comma-separated env var into a list, else fall back to `default`.
+
+    Example:  GROQ_MODELS="openai/gpt-oss-120b,openai/gpt-oss-20b"
+    An empty/blank value is treated as "not set" so a stray empty variable cannot
+    accidentally disable every model.
+    """
+    raw = (_os.getenv(name) or "").strip()
+    if not raw:
+        return list(default)
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+# THE VERIFIED-SOURCE LIST.
+# Only data from these providers may be called "verified". Each entry is a documented,
+# machine-readable (JSON) API - deliberately NOT a scraping target such as forebet.com:
+# scraped HTML breaks without warning, often breaches the site's terms, and would put an
+# LLM in charge of turning prose into numbers (exactly what produced the false
+# "Bournemouth form collapse"). Everything else is AI-mode.
+VERIFIED_SOURCES = {
+    # id: {label, what it is good for, free tier, notes}
+    "api-football": {
+        "name": "API-Football",
+        "base_url": API_BASE,
+        "good_for": "fixtures, results, per-match stats (shots, possession, passes, xG)",
+        "free_tier": "~100 requests/day",
+        "notes": "primary source; venue filters + `to=` cutoff already prevent data leakage",
+    },
+    "football-data": {
+        "name": "football-data.org",
+        "base_url": "https://api.football-data.org/v4",
+        "good_for": "fixtures, results, standings (top leagues)",
+        "free_tier": "10 requests/minute",
+        "notes": "good independent cross-check; no per-match shot/xG detail",
+    },
+    "thesportsdb": {
+        "name": "TheSportsDB",
+        "base_url": "https://www.thesportsdb.com/api/v1/json",
+        "good_for": "fixtures, teams, badges",
+        "free_tier": "generous",
+        "notes": "fixture/team metadata only, not detailed match stats",
+    },
+}
+
+# Which sources count as genuine evidence (labels used in each game's "source" field).
+GENUINE_SOURCE_LABELS = frozenset({
+    "api-football-verified", "api-football-partial",
+})
+
+
+# Groq models, tried in order. The free tier is exhaustible per model and per org (HTTP 429,
+# resets 00:00 UTC), so a smaller model is the fallback. A LIST (not one model) is the key
+# idea: if the big model is rate-limited we retry with a cheaper one.
+#
+# FIXED v4.4.1: the old IDs (llama-3.3-70b-versatile, llama-3.1-8b-instant) were RETIRED on
+# 16 Aug 2026 for free/developer tiers and returned HTTP 404 "model_not_found". That single
+# failure started the chain that ended in fabricated numbers on the dashboard, so these IDs
+# must be kept current: https://console.groq.com/docs/deprecations
+# Override without touching code with the GROQ_MODELS env var (comma-separated).
+GROQ_MODELS = _env_list("GROQ_MODELS", ["openai/gpt-oss-120b", "openai/gpt-oss-20b"])
 GROQ_LIMIT_HINT = ("Groq free-tier rate limit (HTTP 429 / rate_limit) - daily cap reached, resets 00:00 UTC; "
                    "falling back to a smaller model, using local Ollama, or waiting for the reset fixes it")
 
@@ -688,7 +748,11 @@ def _groq_chat(messages, groq_key, max_tokens, temperature=0.5, top_p=None):
 # Gemini is the second cloud provider. It exists purely as a fallback, so the app keeps
 # working when Groq's free tier is exhausted. The model list works the same way: try each
 # in order until one has quota left.
-GEMINI_MODELS = ["gemini-3.5-flash", "gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite"]
+# FIXED v4.4.1: the gemini-2.5-* IDs now return 404 "no longer available to new users"
+# (Google deprecated the 2.5 line on 2 Nov 2026). The "-latest" aliases always point at a
+# current model, so the next retirement will not silently break the app.
+# Override with the GEMINI_MODELS env var (comma-separated, preference order).
+GEMINI_MODELS = _env_list("GEMINI_MODELS", ["gemini-flash-latest", "gemini-flash-lite-latest"])
 GEMINI_LIMIT_HINT = ("Gemini free-tier quota exhausted (HTTP 429 / RESOURCE_EXHAUSTED) - resets daily; "
                      "trying the next Flash model, Groq, or local Ollama")
 
@@ -1380,7 +1444,7 @@ def fetch_top_5_safe_matches(api_key=None, groq_key=None, date_str=None, games_p
         matches = [m for m in matches if m["status"] in UPCOMING_STATUSES]  # that day, not finished
     if not matches:
         return [], msg  # msg carries the real reason: API error/quota, LLM failure, or empty
-    from v3_logic import predict_v4_3, calculate_bankroll_stake_v4_3  # lazy import: avoid an import cycle
+    from v3_logic import predict_v4_3, calculate_bankroll_stake_v4_3, DataQualityError  # lazy import
     results = []
     for m in matches[:max_scan]:
         h, a = m["home"], m["away"]
@@ -1389,8 +1453,15 @@ def fetch_top_5_safe_matches(api_key=None, groq_key=None, date_str=None, games_p
         ag, a_season, asrc, _, _ = fetch_team_data(a, "away", games_played, use_llm=use_llm, mode=mode, before=as_of)
         if not hg or not ag:
             continue
-        pred, status, diff, _, unv = predict_v4_3(hg, ag, h, a, bankroll, lenient=(mode == "lenient"),
-                                                 home_season=h_season, away_season=a_season)
+        # Never rank invented data. A fabricated list can only produce noise, so it is
+        # dropped here instead of being sorted next to real picks (v4.4.1).
+        if _data_tier(hg) >= 3 or _data_tier(ag) >= 3:
+            continue
+        try:
+            pred, status, diff, _, unv = predict_v4_3(hg, ag, h, a, bankroll, lenient=(mode == "lenient"),
+                                                      home_season=h_season, away_season=a_season)
+        except DataQualityError:
+            continue  # failed a safety check on verified data -> not a "safe match"
         if "FLAGGED" in status or "AVOID" in status:
             continue
         # Compute the finished match result (H/D/A) when possible. For an unplayed match
