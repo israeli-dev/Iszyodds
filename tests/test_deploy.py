@@ -134,10 +134,13 @@ def main() -> int:
         check(callable(getattr(consensus, "merge_sources", None)), "consensus exposes merge_sources()")
         check(data_fetcher_v4_3_2.VERIFIED_SOURCES.keys() == {"football-data", "thesportsdb"},
               "VERIFIED_SOURCES lists the two free open-data providers")
-        # The three-level trust ladder must map to three distinct labels.
+        # The trust ladder must map each label to its OWN level - no two rungs collapsing
+        # into one word, which would let a disputed pick read like a checked one.
         ladder = [v3_logic.data_confidence([{"source": s}]) for s in
-                  ("consensus-verified", "consensus-checked", "consensus-single")]
-        check(len(set(ladder)) == 3, f"data_confidence() reports 3 distinct levels {ladder}")
+                  ("consensus-verified", "consensus-checked", "consensus-single",
+                   "consensus-disputed")]
+        check(len(set(ladder)) == 4, f"data_confidence() reports 4 distinct levels {ladder}")
+        check(ladder[-1] == "disputed", f"the disputed rung is its own word ({ladder[-1]})")
     except Exception as exc:  # pragma: no cover - reported as a failure below
         check(False, f"importing the modules raised {type(exc).__name__}: {exc}")
 

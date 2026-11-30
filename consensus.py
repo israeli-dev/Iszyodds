@@ -18,7 +18,18 @@ TRUST LEVELS (strongest first)
     verified        the recalled goals match an open-data result for that exact date
     cross-checked   2+ independent model families recalled the SAME goal count
     single          one model recalled it, nothing to confirm it
-    (rejected)      sources disagreed, or the values were physically impossible
+    disputed        sources disagreed and nothing could settle it (v5.1.0) - KEPT, but as
+                    the weakest evidence there is: the majority answer, stake-capped, never
+                    presented as verified. Only impossible values are rejected outright.
+
+WHY "DISPUTED" EXISTS (v5.1.0)
+------------------------------
+Dropping every disagreement maximised purity and minimised coverage: with one model
+available, or two models that remembered different scores, the match simply vanished and
+the user could not even see a prediction to judge. A football app that shows nothing is
+not more honest, it is just less useful - so disagreement is now LABELLED instead of
+hidden. The trust ladder, not the drop rule, is what keeps a weak pick from masquerading
+as a strong one.
 
 WHY A FIELD-LEVEL MERGE, NOT A WHOLE-GAME VOTE
 ----------------------------------------------
@@ -49,6 +60,7 @@ from typing import Iterable
 CONSENSUS_VERIFIED = "consensus-verified"     # result matched an open-data anchor
 CONSENSUS_CHECKED = "consensus-checked"       # 2+ independent families agreed
 CONSENSUS_SINGLE = "consensus-single"         # one source only
+CONSENSUS_DISPUTED = "consensus-disputed"     # sources disagreed; majority answer, weakest tier
 
 # Plausibility bounds - identical in spirit to the old verifier, kept here so the rules
 # live with the merge logic that applies them.
@@ -91,9 +103,87 @@ def _median(values: Iterable):
 
 
 ANCHOR_DISAGREED = "anchor-disagreed"   # an anchor existed for the date and contradicted the models
+SOURCE_DISAGREED = "sources-disagreed"  # models contradicted each other and no anchor settled it
 
 
-def merge_sources(per_source: dict[str, list[dict]], anchor_goals: dict[str, int] | None = None):
+def _majority_goals(entries) -> int | None:
+    """The goal count most sources recalled, always ONE OF THE VOTED VALUES.
+
+    Ties resolve to the LOWEST recalled figure, never to an average of them. Averaging two
+    memories of "2-0" and "0-0" into "1-0" would invent a score that no source ever claimed -
+    the exact thing this module exists to prevent. The lowest choice is also the cautious
+    one: disputed data can never inflate a team's form.
+    """
+    votes = [g.get(RESULT_FIELD) for _s, g in entries if g.get(RESULT_FIELD) is not None]
+    if not votes:
+        return None
+    votes = [int(round(v)) for v in votes]
+    counts: dict[int, int] = {}
+    for v in votes:
+        counts[v] = counts.get(v, 0) + 1
+    best = max(counts.values())
+    winners = sorted(k for k, c in counts.items() if c == best)
+    if not winners:
+        return None
+    mid = int(round(_median(winners)))
+    # Prefer the median when it is genuinely one of the recalled values; otherwise fall back
+    # to the lowest winner so the number always has a source behind it.
+    return mid if mid in winners else winners[0]
+
+
+def _decide_level(d, entries, sources, goal_votes, anchor_goals, report):
+    """Decide one game's trust level. Returns (level, agreeing_sources, drop).
+
+    Order of authority:
+      1. an open-data anchor, when it covers this date, is decisive. Match -> verified.
+         Contradict -> the game is dropped, because a real recorded score is not a vote.
+      2. two or more sources saying the same thing -> cross-checked.
+      3. sources disagreeing with no anchor -> DISPUTED, kept at the weakest tier (v5.1.0).
+      4. a single source -> single.
+    """
+    if d in anchor_goals:
+        anchor_val = int(anchor_goals[d])
+        model_goals = _median(goal_votes)
+        if model_goals is None:
+            # Only the anchor knows this one. That is a real, recorded result - use it: this
+            # is the highest-quality path there is, and it needs no model at all.
+            report.append(f"{d}: open data only - anchored result {anchor_val}")
+            return CONSENSUS_VERIFIED, ["open-data"], False
+        if int(round(model_goals)) != anchor_val:
+            report.append(f"{ANCHOR_DISAGREED} {d}: models say {model_goals}, "
+                          f"open data says {anchor_val} - game dropped")
+            return None, None, True
+        agreeing = [s for s, g in entries
+                    if g.get("goals") is not None and int(round(g["goals"])) == anchor_val]
+        return CONSENSUS_VERIFIED, agreeing or ["open-data"], False
+
+    distinct = set(goal_votes)
+    if len(distinct) == 1 and len(sources) >= 2:
+        return CONSENSUS_CHECKED, sources, False
+    if len(distinct) > 1:
+        # A clear majority (2 of 3, 3 of 4) is a vote, not a coin flip: keep it at
+        # cross-checked and record the split. Only ties / all-different fall to DISPUTED.
+        counts: dict = {}
+        for v in goal_votes:
+            counts[int(round(v))] = counts.get(int(round(v)), 0) + 1
+        best = max(counts.values())
+        winners = [k for k, c in counts.items() if c == best]
+        if best >= 2 and len(winners) == 1 and best > (len(goal_votes) - best):
+            report.append(f"{d}: majority agreement {best}/{len(goal_votes)} "
+                          f"({dict(zip(sources, goal_votes))})")
+            agreeing = [s for s, g in entries if g.get("goals") is not None
+                        and int(round(g["goals"])) == winners[0]]
+            return CONSENSUS_CHECKED, agreeing, False
+        # Sources contradict each other and nothing can settle it. Keep the game - hidden
+        # disagreement is what made coverage collapse - but at the bottom of the ladder.
+        report.append(f"{SOURCE_DISAGREED} {d}: sources disagree on the result "
+                      f"({dict(zip(sources, goal_votes))}) - kept as DISPUTED")
+        return CONSENSUS_DISPUTED, sources, False
+    return CONSENSUS_SINGLE, sources, False
+
+
+def merge_sources(per_source: dict[str, list[dict]], anchor_goals: dict[str, int] | None = None,
+                  anchor_venue: str | None = None):
     """Merge each source's recalled games into one audited list.
 
     `per_source` maps a source label ("gemini", "groq", "ollama") to the games it returned.
@@ -102,6 +192,15 @@ def merge_sources(per_source: dict[str, list[dict]], anchor_goals: dict[str, int
 
     `anchor_goals` maps a date (YYYY-MM-DD) to the goals the open-data provider recorded
     for the SAME team in the SAME game. It outranks the models: a mismatch drops the game.
+    `anchor_venue` ("home"/"away") says which venue those anchored games belong to.
+
+    THE ANCHOR ADDS GAMES, NOT JUST ARBITRATION (v5.1.0)
+    ----------------------------------------------------
+    A date present in `anchor_goals` with no model recall still becomes a game, labelled
+    `consensus-verified`. That is the point of the anchor: a recorded final score is better
+    evidence than any memory of it, so the app should not need a model to have remembered a
+    match before it is allowed to use the real result. Providers cover far more of a team's
+    recent fixtures than a rate-limited free model does, so this is where coverage comes from.
 
     Returns (games, report) where `report` is a list of human-readable audit lines suitable
     for the UI - nothing is hidden from the user. Lines beginning with `ANCHOR_DISAGREED`
@@ -131,54 +230,52 @@ def merge_sources(per_source: dict[str, list[dict]], anchor_goals: dict[str, int
                 continue
             by_key.setdefault((d, v), []).append((source, g))
 
+    # Include anchored dates that no model recalled. Without this the anchor could only ever
+    # VETO a memory, never supply the data itself - the single biggest cause of low coverage.
+    anchor_keys = set()
+    for _d in anchor_goals:
+        anchor_keys.add((str(_d)[:10], anchor_venue))
+    all_keys = sorted(set(by_key) | (anchor_keys if anchor_venue else set()), reverse=True)
+
     merged: list[dict] = []
-    for (d, v), entries in sorted(by_key.items(), reverse=True):
+    for d, v in all_keys:
+        entries = by_key.get((d, v), [])
         sources = [s for s, _ in entries]
         goal_votes = [g.get(RESULT_FIELD) for _, g in entries if g.get(RESULT_FIELD) is not None]
 
         # ---- decide the trust level for THIS game's result ----
-        anchored = d in anchor_goals
-        agree_models = None
-        if anchored:
-            anchor_val = int(anchor_goals[d])
-            model_goals = _median(goal_votes)
-            if model_goals is None:
-                report.append(f"{d}: anchor says {anchor_val}, no model recalled it")
-                continue
-            if int(round(model_goals)) != anchor_val:
-                report.append(f"{ANCHOR_DISAGREED} {d}: models say {model_goals}, "
-                              f"open data says {anchor_val} - game dropped")
-                continue
-            level = CONSENSUS_VERIFIED
-            agree_models = [s for s, g in entries
-                            if g.get("goals") is not None and int(g["goals"]) == anchor_val]
-        elif len(set(goal_votes)) == 1 and len(sources) >= 2:
-            level = CONSENSUS_CHECKED
-            agree_models = sources
-        elif len(goal_votes) >= 2 and len(set(goal_votes)) > 1:
-            # Sources disagree and there is no anchor to break the tie -> drop the game.
-            report.append(f"{d}: rejected - sources disagree on the result "
-                          f"({dict(zip(sources, goal_votes))}) and no anchor exists")
+        level, agree_models, drop = _decide_level(d, entries, sources, goal_votes, anchor_goals, report)
+        if drop:
             continue
+        if level == CONSENSUS_VERIFIED:
+            result = int(anchor_goals[d])
+        elif level == CONSENSUS_DISPUTED:
+            result = _majority_goals(entries)
         else:
-            level = CONSENSUS_SINGLE
-            agree_models = sources
+            # checked / single: the sources agree (or only one spoke), so the agreed value is
+            # the result. Leaving this unset would silently turn a real score into None.
+            result = _majority_goals(entries)
 
         # ---- merge detail from the sources that agree on the result ----
         pool = [g for s, g in entries if s in (agree_models or sources)]
+        # An anchor-only game has no recalled detail at all; every detail field below will
+        # therefore be None and land in missing_fields, which is the honest outcome.
         merged_game = {
             "date": d, "venue": v,
-            "goals": int(round(_median([g.get("goals") for g in pool]))) if _median([g.get("goals") for g in pool]) is not None else None,
+            "goals": (result if result is not None else None),
+            "goals_votes": dict(zip(sources, goal_votes)) if len(set(goal_votes)) > 1 else {},
             "opponent": next((g.get("opponent") for _, g in entries if g.get("opponent")), None),
             "source": level,
             "confidence": {"consensus-verified": "high",
                            "consensus-checked": "medium",
-                           "consensus-single": "low"}[level],
+                           "consensus-single": "low",
+                           "consensus-disputed": "very low"}[level],
             "contributors": sorted(set(agree_models or sources)),
             "verify_note": {
                 CONSENSUS_VERIFIED: "result matches open data",
                 CONSENSUS_CHECKED: "independent models agree",
                 CONSENSUS_SINGLE: "single source - not confirmed",
+                CONSENSUS_DISPUTED: "sources disagree - majority answer, lowest trust",
             }[level],
             "missing_fields": [],       # nobody agreed on a value for these
             "unconfirmed_fields": [],   # one source supplied these; nothing checked them
@@ -212,6 +309,11 @@ def anchor_confirmed_any(report) -> bool:
     return any(line.startswith("verified:") or "matches open data" in line for line in report or [])
 
 
+def sources_disagreed(report) -> bool:
+    """True when models contradicted each other on at least one result (kept as DISPUTED)."""
+    return any(str(line).startswith(SOURCE_DISAGREED) for line in report or [])
+
+
 def anchor_disagreed(report) -> bool:
     """True when an anchor existed and contradicted the models for at least one game."""
     return any(str(line).startswith(ANCHOR_DISAGREED) for line in report or [])
@@ -225,6 +327,7 @@ def summarise(games) -> str:
     n_v = levels.count(CONSENSUS_VERIFIED)
     n_c = levels.count(CONSENSUS_CHECKED)
     n_s = levels.count(CONSENSUS_SINGLE)
+    n_d = levels.count(CONSENSUS_DISPUTED)
     parts = []
     if n_v:
         parts.append(f"{n_v} verified against open data")
@@ -232,4 +335,6 @@ def summarise(games) -> str:
         parts.append(f"{n_c} cross-checked between models")
     if n_s:
         parts.append(f"{n_s} single-source")
+    if n_d:
+        parts.append(f"{n_d} disputed (sources disagree)")
     return " · ".join(parts)

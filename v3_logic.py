@@ -58,7 +58,7 @@ from datetime import datetime, timedelta
 #          Fabricated random data is no longer part of the prediction chain at all.
 # v4.5.1 = pinned the free-tier LLM models (Gemini gemini-3.8-flash -> gemini-3.5-flash-lite);
 #          a retired model ID now fails loudly by name instead of silently.
-MODEL_VERSION = "v5.0.0"
+MODEL_VERSION = "v5.1.0"
 
 
 class DataQualityError(ValueError):
@@ -95,11 +95,12 @@ LLM_SOURCES = frozenset({"llm-recall", "llm-corroborated"})
 def data_confidence(games):
     """Describe how solid a form list is, in words the UI can show.
 
-    The v5.0.0 ladder, strongest first:
+    The v5.1.0 ladder, strongest first:
 
         "verified"              models agree AND the open-data anchor confirms the result
         "cross-checked"         independent model families agree; no anchor for that league
         "single source"         one source only - recorded, never presented as verified
+        "disputed"              sources disagreed; majority answer, weakest evidence (v5.1.0)
         "fabricated"            random/synthetic placeholder data (AI-mode only)
 
     "none" is returned for an empty list. Legacy labels (api-football-verified,
@@ -108,6 +109,10 @@ def data_confidence(games):
     srcs = {str(g.get("source", "")) for g in (games or [])}
     if not srcs:
         return "none"
+    if srcs & {"consensus-disputed"}:
+        # Disputed data is kept so the match is visible at all, but it is the weakest rung
+        # and it is reported as such - never rounded up to "cross-checked".
+        return "disputed"
     if srcs & {"synthetic-fallback", "synthetic"}:
         return "fabricated"
     # A form list is only as strong as its WEAKEST game: 4 verified games + 1 unconfirmed
@@ -122,6 +127,8 @@ def data_confidence(games):
             rank[s] = 1
         elif s in ({"consensus-single"} | LLM_SOURCES):
             rank[s] = 2
+        elif s == "consensus-disputed":
+            rank[s] = 3
         else:
             rank[s] = 3
     weakest = max(rank.values())
@@ -584,15 +591,29 @@ def predict_v4_3(home_games, away_games, home_team, away_team, bankroll=1000, le
         pred = f"FINAL: DRAW or AVOID - No edge (diff {diff:.1f})"
         status = "🔴 AVOID - 0% Stake"
 
-    # A SURE pick built on estimated data must never advertise the full 2% stake:
-    # rewrite it to 0.5% and say why, in the same string the UI displays.
-    if is_unverified and "SURE" in status:
-        status = status.replace("2%", "0.5% - AI-mode (estimates never shown as verified)")
-    # State the evidence level in the status itself. An LLM-only pick must never look
-    # identical to a verified one, even though both may say "SURE".
+    # ---------- stake caps: one place, so the sentence reads properly ----------
+    # Two separate reasons can cap a stake, and a pick can hit both:
+    #   * the data is estimated (is_unverified) -> 0.5%, never the full 2%;
+    #   * the data is DISPUTED (sources disagreed, v5.1.0) -> 0.5% as well. Keeping the
+    #     match visible is a courtesy to the user, not a reason to bet more on it.
+    # Replacing the "N% Bankroll" clause (rather than the bare number) keeps the string
+    # readable: "🟢 SURE - 0.5% Bankroll (disputed data ...)".
     confidence = data_confidence(home_games + away_games)
-    if confidence in ("recalled (unverified)", "recalled+cross-checked"):
+    disputed = (confidence == "disputed"
+                or any(str(g.get("source", "")) == "consensus-disputed"
+                       for g in (home_games + away_games)))
+    cap_note = None
+    if disputed:
+        cap_note = "disputed data - sources disagree, treat as weak"
+    elif is_unverified and "SURE" in status:
+        cap_note = "AI-mode - estimates are never shown as verified"
+    elif confidence in ("recalled (unverified)", "recalled+cross-checked"):
+        # State the evidence level in the status itself: an LLM-only pick must never look
+        # identical to a verified one, even though both may say "SURE".
         status = status + f" | 🧠 data: {confidence}"
+    if cap_note:
+        status = re.sub(r"\d+(?:\.\d+)?% Bankroll", "0.5% Bankroll", status)
+        status = status + f" | ⚖️ {cap_note}" if disputed else status + f" | 🧠 {cap_note}"
     # Attach every note collected above so nothing is hidden from the user.
     if notes:
         status = status + " | ⚠️ " + "; ".join(notes)
@@ -607,7 +628,7 @@ def calculate_bankroll_stake_v4_3(status, bankroll):
     The status string is the single source of truth for risk, so we simply look for the
     percentage marker inside it:
         0%      -> no bet (FLAGGED / AVOID)
-        0.5%    -> AI-mode maximum (estimated data)
+        0.5%    -> capped: estimated (AI-mode) OR disputed data
         1%      -> Double Chance pick
         2%      -> fully verified SURE pick
     Returns a tuple: (money to stake, short label for the UI).
@@ -616,7 +637,7 @@ def calculate_bankroll_stake_v4_3(status, bankroll):
     if "FLAGGED" in status or "AVOID" in status or "0%" in status:
         return 0, "0% - AVOID"
     if "0.5%" in status:
-        return bankroll * 0.005, "0.5% - AI-mode Max"
+        return bankroll * 0.005, "0.5% - capped (estimated or disputed data)"
     if "1%" in status:
         return bankroll * 0.01, "1% - Double"
     if "2%" in status:

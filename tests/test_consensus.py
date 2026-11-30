@@ -13,10 +13,13 @@ So these checks test the EVIDENCE RULES, not the maths:
 
     1. two independent models that agree          -> consensus-checked
     2. models that also match the open-data anchor -> consensus-verified
-    3. models that disagree with the anchor        -> the game is DROPPED
+    3. models that disagree with the anchor        -> the game is DROPPED (a recorded score
+                                                      is not a vote)
     4. models that disagree with each other,
-       with no anchor                             -> the game is DROPPED
+       with no anchor                             -> KEPT as consensus-disputed (v5.1.0),
+                                                      majority answer, lowest trust, capped
     5. one model only                              -> consensus-single
+   5b. an anchor date no model recalled            -> consensus-verified, no model call needed
     6. impossible values (SOT > shots, goals with
        no shots)                                   -> rejected, never merged
     7. detail fields nobody agrees on stay None     -> never defaulted
@@ -98,13 +101,57 @@ def main() -> int:
     check(any("open data says" in line for line in report),
           "report names the disagreement so it is visible in the UI")
 
-    print("\n=== 4. models disagree with each other, no anchor -> game DROPPED ===")
+    print("\n=== 4. models disagree with each other, no anchor -> KEPT as disputed ===")
+    # v5.1.0: hiding the match made the app show nothing at all, which is less useful and
+    # no more honest. The disagreement is now LABELLED - weakest tier, never verified.
     games, report = consensus.merge_sources({
         "ollama": [real_game("2026-11-04", "home", 2)],
         "cloud-llm": [real_game("2026-11-04", "home", 0)],
     })
-    check(games == [], f"game dropped (got {len(games)} games)")
+    check(len(games) == 1, f"game kept, not hidden (got {len(games)})")
+    if games:
+        g = games[0]
+        check(g["source"] == consensus.CONSENSUS_DISPUTED,
+              f"labelled {g['source']} (expected consensus-disputed)")
+        check(g["confidence"] == "very low", f"confidence is very low ({g['confidence']})")
+        check(g["goals"] in (0, 2), f"a recalled answer is used, not an invention ({g['goals']})")
+        check(g["goals_votes"], f"the split is recorded for the UI ({g['goals_votes']})")
     check(any("disagree" in line for line in report), "report names the disagreement")
+    check(consensus.sources_disagreed(report), "sources_disagreed() detects it")
+
+    print("\n=== 4b. a clear majority is cross-checked, not disputed ===")
+    games, _ = consensus.merge_sources({
+        "ollama": [real_game("2026-11-11", "home", 2)],
+        "cloud-llm": [real_game("2026-11-11", "home", 2)],
+        "third": [real_game("2026-11-11", "home", 0)],
+    })
+    check(len(games) == 1 and games[0]["source"] == consensus.CONSENSUS_CHECKED,
+          f"2 of 3 -> {games[0]['source'] if games else 'nothing'}")
+    check(games and games[0]["goals"] == 2, f"the majority answer wins ({games[0]['goals'] if games else None})")
+
+    print("\n=== 4c. three-way disagreement -> disputed, median answer ===")
+    games, _ = consensus.merge_sources({
+        "a": [real_game("2026-11-12", "home", 0)],
+        "b": [real_game("2026-11-12", "home", 1)],
+        "c": [real_game("2026-11-12", "home", 3)],
+    })
+    check(len(games) == 1 and games[0]["source"] == consensus.CONSENSUS_DISPUTED,
+          f"all different -> {games[0]['source'] if games else 'nothing'}")
+    check(games and games[0]["goals"] == 1, f"median of the votes ({games[0]['goals'] if games else None})")
+
+    print("\n=== 4d. disputed data may never take a full stake ===")
+    import v3_logic
+    disputed_games = [dict(real_game(f"2026-10-{d:02d}", "home", g),
+                           source=consensus.CONSENSUS_DISPUTED)
+                      for d, g in ([("x", 0)] and [(2, 3), (9, 2), (16, 3), (23, 2), (25, 3)])]
+    verified_games = [dict(real_game(f"2026-10-{d:02d}", "home", 0),
+                           source=consensus.CONSENSUS_VERIFIED) for d in (2, 9, 16, 23, 25)]
+    check(v3_logic.data_confidence(disputed_games) == "disputed", "data_confidence() says disputed")
+    _p, status, _d, _n, _u = v3_logic.predict_v4_3(disputed_games, verified_games, "A", "B", 1000,
+                                                   lenient=True)
+    stake, label = v3_logic.calculate_bankroll_stake_v4_3(status, 1000)
+    check("0.5%" in status and "2%" not in status, f"the SURE status is capped: {status.split('|')[0].strip()}")
+    check(stake <= 5.0, f"stake capped at 0.5% ({stake})")
 
     print("\n=== 5. one model only -> consensus-single (never 'verified') ===")
     games, report = consensus.merge_sources({"ollama": [real_game("2026-11-05", "away", 1)]})
