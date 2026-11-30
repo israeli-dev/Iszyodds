@@ -41,7 +41,7 @@ ROOT = Path(__file__).resolve().parent.parent
 LOCAL_MODULES = {
     "provider_apifootball", "canonical", "features", "predictor", "explain",
     "pipeline", "backtest", "validation", "acquisition", "markets", "models",
-    "evidence", "eligibility", "calibration", "snapshots",
+    "evidence", "eligibility", "calibration", "snapshots", "promotion",
 }
 
 # Modules retired in v6.0.0. They still exist under legacy/ for reference, but a top-level
@@ -54,7 +54,7 @@ FAILED: list[str] = []
 SHIPPING_FILES = (
     "app.py", "provider_apifootball.py", "canonical.py", "features.py",
     "predictor.py", "explain.py", "pipeline.py", "backtest.py", "validation.py",
-    "acquisition.py", "markets.py", "models.py", "evidence.py", "eligibility.py", "calibration.py", "snapshots.py",
+    "acquisition.py", "markets.py", "models.py", "evidence.py", "eligibility.py", "calibration.py", "snapshots.py", "promotion.py",
 )
 
 
@@ -275,6 +275,19 @@ def main() -> int:
         # The rule that stops a language model relabelling its own output as verified.
         check(evidence.is_usable(evidence.CONFLICTED) is False,
               "a conflicted value can never be used as model input")
+
+        # ---- champion/challenger promotion, with rollback ----
+        import promotion
+        for cap in ("compare", "promote", "rollback", "history", "current_champion",
+                    "log_loss", "spec"):
+            check(callable(getattr(promotion, cap, None)), f"promotion exposes {cap}()")
+        # A promotion must never be possible without a comparison that recommends it.
+        check(promotion.promote("v2", {}, "v1", directory="/tmp/_guard")["ok"] is False,
+              "a promotion without a comparison is refused")
+        check(promotion.spec()["significance_se"] >= 2.0,
+              "a challenger must beat the champion by a real margin")
+        check("rollback" in promotion.spec()["rollback"].lower(),
+              "rollback is part of the promotion contract")
 
         # ---- snapshots make predictions auditable ----
         import snapshots

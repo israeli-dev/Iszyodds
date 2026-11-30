@@ -40,6 +40,12 @@ jobs:
       - name: Market readiness and team fairness
         run: python tests/test_markets.py
 
+      # Per-market scoring and champion/challenger promotion. The refusals are the point:
+      # a challenger that does not beat the champion by more than noise is not promoted, and
+      # a promotion can always be rolled back.
+      - name: Per-market backtest and promotion gate
+        run: python tests/test_promotion.py
+
       # Immutable snapshots: identical inputs and model versions reproduce identical numbers,
       # and the store physically refuses to rewrite history.
       - name: Snapshots and reproducibility
