@@ -49,6 +49,24 @@ HISTORY_DEPTH = 20
 # A fixture whose stored copy is older than this is refreshed before it is predicted.
 FRESHNESS_MINUTES = 30
 
+# The only statuses that can carry a pre-match prediction. `live` is included because a
+# match in progress still has a result to come and the pre-match model is the honest base
+# for it; everything else is either finished or not going to be played as scheduled.
+PREDICTABLE_STATUSES = ("scheduled", "live")
+
+# Human wording for the refusals, so the UI never shows a bare internal code.
+STATUS_LABELS = {
+    "finished": "finished",
+    "postponed": "postponed",
+    "cancelled": "cancelled",
+    "abandoned": "abandoned",
+    "suspended": "suspended",
+    "interrupted": "interrupted",
+    "awarded": "awarded by the competition (not played)",
+    "walkover": "a walkover (not played)",
+    "unknown": "of unknown status",
+}
+
 
 def _now():
     return datetime.now(timezone.utc)
@@ -202,14 +220,17 @@ def predict_fixture(fixture_id, window=features.DEFAULT_WINDOW, db_path=None,
         return out
     out["fixture"] = fixture
 
-    # ---- status guard: a postponed match cannot have a normal prediction ----
+    # ---- status guard: only a match that has not started can be predicted ----
+    #
+    # Written as an ALLOW-LIST, not a deny-list. The provider publishes twenty status codes,
+    # and several of them (awarded, walkover, interrupted) describe a match that is decided
+    # administratively or has stopped - neither has a pre-match prediction to make. A
+    # deny-list would let any code we forgot about through, so the rule is inverted: predict
+    # only what is genuinely still to be played.
     status = fixture.get("status")
-    if status in ("postponed", "cancelled", "abandoned", "suspended"):
-        out["reason"] = f"match is {status} - no pre-match prediction is valid"
-        out["status_warning"] = True
-        return out
-    if status == "finished":
-        out["reason"] = "match has already finished"
+    if status not in PREDICTABLE_STATUSES:
+        label = STATUS_LABELS.get(status, status)
+        out["reason"] = f"match is {label} - no pre-match prediction is valid"
         out["status_warning"] = True
         return out
     if fixture.get("suspended"):

@@ -146,7 +146,13 @@ with st.sidebar:
                     text=f"Daily quota: {remaining} of {limit_day} requests left")
     elif limit_day:
         st.caption(f"Daily quota: {limit_day} requests")
-    st.caption(f"Requests used this session: {quota.get('requests_today', 0)}")
+
+    # The provider publishes a per-minute allowance as well as a daily one, and the docs
+    # warn that exceeding it can get a key blocked by their firewall - so it is shown
+    # rather than left for the user to discover the hard way.
+    if quota.get("remaining_minute") is not None and quota.get("limit_minute"):
+        st.caption(f"Per-minute: {quota['remaining_minute']} of {quota['limit_minute']} left")
+    st.caption(f"Requests counted this session: {quota.get('requests_today', 0)}")
 
     if st.button("Test the connection", width="stretch"):
         with st.spinner("Calling the provider..."):

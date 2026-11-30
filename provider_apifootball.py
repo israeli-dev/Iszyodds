@@ -63,7 +63,16 @@ _CACHE: dict[str, tuple[float, object]] = {}
 
 # Daily quota accounting. API-Football reports the real numbers in every response header,
 # so these are overwritten with the truth whenever a request succeeds.
-_QUOTA = {"requests_today": 0, "limit_day": None, "last_reset": None}
+# Live quota state, filled from the response headers. `/status` is free and reports the
+# authoritative numbers, so these are corrected on every status call rather than assumed.
+_QUOTA = {
+    "requests_today": 0,       # requests used today, derived from the day headers
+    "limit_day": None,         # daily allowance for this plan
+    "requests_remaining": None,  # what the provider says is left today
+    "limit_minute": None,      # per-minute allowance
+    "remaining_minute": None,  # per-minute headroom
+    "last_reset": None,
+}
 
 
 def api_key():
@@ -142,7 +151,10 @@ def _get(path, params=None, ttl=CACHE_TTL_FIXTURES):
                 if errors and (isinstance(errors, dict) and any(errors.values())
                                or isinstance(errors, list) and errors):
                     return None, f"provider rejected the request: {errors}"
-                _QUOTA["requests_today"] += 1
+                # /status is free: "This call does not count against the daily quota."
+                # Counting it locally would make the session tally disagree with the plan.
+                if path != "/status":
+                    _QUOTA["requests_today"] += 1
                 _CACHE[cache_key] = (time.time(), data)
                 return data, ""
             if r.status_code in (401, 403):
@@ -163,30 +175,82 @@ def _get(path, params=None, ttl=CACHE_TTL_FIXTURES):
 
 
 def _read_quota_headers(response):
-    """Copy the provider's real quota numbers into _QUOTA (headers are authoritative)."""
-    remaining = response.headers.get("x-ratelimit-requests-remaining")
-    limit = response.headers.get("x-ratelimit-requests-limit")
-    if limit and limit.isdigit():
-        _QUOTA["limit_day"] = int(limit)
-    if remaining and remaining.isdigit() and _QUOTA["limit_day"]:
-        _QUOTA["requests_today"] = _QUOTA["limit_day"] - int(remaining)
+    """Copy the provider's real quota numbers into _QUOTA.
+
+    The headers are authoritative and the docs name four of them, in two pairs:
+
+        x-ratelimit-requests-limit / -remaining   requests per DAY
+        X-RateLimit-Limit / -Remaining            requests per MINUTE
+
+    The per-minute pair matters as much as the daily one: the docs warn that exceeding
+    the per-minute rate can get a key blocked by their firewall, so the UI needs to show
+    both rather than only counting the day down.
+    """
+    def as_int(name):
+        raw = response.headers.get(name)
+        try:
+            return int(raw) if raw is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    day_limit = as_int("x-ratelimit-requests-limit")
+    day_remaining = as_int("x-ratelimit-requests-remaining")
+    if day_limit is not None:
+        _QUOTA["limit_day"] = day_limit
+    if day_remaining is not None:
+        _QUOTA["requests_remaining"] = day_remaining
+        if _QUOTA["limit_day"]:
+            _QUOTA["requests_today"] = _QUOTA["limit_day"] - day_remaining
+
+    minute_limit = as_int("X-RateLimit-Limit")
+    minute_remaining = as_int("X-RateLimit-Remaining")
+    if minute_limit is not None:
+        _QUOTA["limit_minute"] = minute_limit
+    if minute_remaining is not None:
+        _QUOTA["remaining_minute"] = minute_remaining
 
 
 # ---------- A. status / connectivity ----------
 
 def status():
-    """Cheap connectivity + account check. Returns (info, reason)."""
+    """Cheap connectivity + account check. Returns (info, reason).
+
+    The docs show `/status` replying with `response` as an OBJECT:
+
+        {"response": {"account": {...}, "subscription": {...},
+                      "requests": {"current": 12, "limit_day": 100}}}
+
+    Every other endpoint replies with `response` as a LIST, and an earlier version of this
+    client assumed that here too - which silently blanked the whole sidebar. Both shapes
+    are accepted now, because the cost of being wrong is an unreadable quota panel.
+    """
     data, reason = _get("/status", ttl=60)
     if data is None:
         return None, reason
-    resp = (data.get("response") or {})
-    sub = resp.get("subscription") or {}
+
+    resp = data.get("response")
+    if isinstance(resp, list):
+        resp = resp[0] if resp else {}
+    if not isinstance(resp, dict):
+        resp = {}
+
+    subscription = resp.get("subscription") or {}
+    requests_info = resp.get("requests") or {}
+
+    # The subscription response carries the authoritative day limit, so use it when the
+    # headers have not been seen yet (e.g. the very first call of a session).
+    if requests_info.get("limit_day") and not _QUOTA.get("limit_day"):
+        _QUOTA["limit_day"] = requests_info["limit_day"]
+    if requests_info.get("current") is not None and _QUOTA.get("limit_day"):
+        _QUOTA["requests_remaining"] = max(_QUOTA["limit_day"] - requests_info["current"], 0)
+
     return {
         "account": (resp.get("account") or {}).get("firstname", ""),
-        "plan": (resp.get("subscription") or {}).get("plan", ""),
-        "active": bool(sub.get("active")),
-        "requests_today": resp.get("requests", {}).get("current"),
-        "limit_day": resp.get("requests", {}).get("limit_day"),
+        "plan": subscription.get("plan", ""),
+        "active": bool(subscription.get("active")),
+        "plan_ends": subscription.get("end"),
+        "requests_today": requests_info.get("current"),
+        "limit_day": requests_info.get("limit_day"),
     }, ""
 
 
