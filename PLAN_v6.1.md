@@ -125,7 +125,7 @@ Each stage ships with tests and is complete on its own. Nothing is left half-wir
 | **S2** | Evidence layer + reconciliation (Phase 4) | Provenance must exist before eligibility can reason about it |
 | **S3** | Eligibility / team fairness (Phase 7) | Symmetrical missing-data policy, sample-size fairness |
 | **S4** ✅ | Market registry + readiness/abstention (Phases 8, 11) | **Done.** See "Stage 4 result". |
-| **S5** | Model families: Dixon-Coles, Elo, baseline, validated ensemble (Phase 9) | Needs the eligibility layer to define valid feature subsets |
+| **S5** ✅ | Model families: Dixon-Coles, Elo, baseline, validated ensemble (Phase 9) | **Done.** See "Stage 5 result". |
 | **S6** | Calibration, uncertainty, disagreement (Phase 10) | Needs out-of-sample predictions from S5 |
 | **S7** | Snapshots + reproducibility (Phase 12) | Needs stable model outputs |
 | **S8** | Backtest extension: per-market, champion/challenger (Phase 13) | Measures everything built above |
@@ -275,3 +275,88 @@ A paired comparative feature is used only when **both** teams have it. With home
 present and away shot data missing, the shots market is refused — and refused identically
 when the situation is mirrored. The better-documented team never gains an advantage, and
 half a comparison is never presented as a comparison.
+
+---
+
+## Stage 5 result
+
+The engine had one model. One model cannot disagree with itself, so the directive's required
+"model disagreement" signal was structurally undefined — there was nothing to compare. Four
+independent families now answer every fixture, and the engine reports all of them plus how
+far apart they are.
+
+### The four families, and why each one exists
+
+| Model | What it uses | Why it is a genuinely different opinion |
+|---|---|---|
+| Poisson | goal rates, home/away strength, shrunk to league mean | the incumbent; scores treated as independent |
+| Dixon-Coles | the same two rates | corrects a **measured** defect: independent Poisson under-rates 0-0 and 1-1 |
+| Elo | results only | cannot be fooled by a quirk in the shot or possession features |
+| Baseline | league frequencies, teams ignored | the floor — a model that cannot beat "the home side usually wins" has learned nothing |
+
+Every model obeys one contract: it returns a distribution that sums to 1, or it returns
+**nothing** with a stated reason. None of them substitutes a default for a missing input.
+
+### The ensemble is measured, not assumed — and it is currently OFF
+
+The directive is explicit that more models do not automatically mean better accuracy, and
+`backtest.py` now settles the question with a paired test instead of an opinion. On a
+simulated league of 20 teams over 60 matchdays (528 scored matches, walk-forward, no leakage):
+
+| Model | Accuracy | Log loss | Brier |
+|---|---|---|---|
+| Elo | 46.0% | **1.0613** | **0.6394** |
+| Baseline | 44.9% | 1.0698 | 0.6466 |
+| Poisson | 42.8% | 1.0705 | 0.6467 |
+| Dixon-Coles | 42.8% | 1.0724 | 0.6472 |
+| *equal blend of all four* | — | 1.0585 | — |
+| *equal blend of the best two* | — | 1.0559 | — |
+
+Both blends beat the best single model on raw log loss — and **neither improvement is larger
+than two standard errors** (0.0028 ± 0.0081 and 0.0054 ± 0.0062). So the ensemble is not
+used. Reporting that honestly is the point: the blend *looks* better, and the test says the
+difference is indistinguishable from luck on this sample. `ensemble()` defaults to returning
+a single model and reports disagreement instead, and it **refuses** weights that name a model
+which did not run.
+
+The incumbent Poisson is still the headline number, because nothing has yet beaten it by a
+margin that survives the test. Elo's lead here is a property of a synthetic league, not
+evidence about real football.
+
+### Disagreement is a real signal
+
+On a worked fixture, adding Elo to the comparison moved agreement from **low** to
+**moderate** (max spread across models 13.6 percentage points on the most contested outcome).
+That is the intended behaviour: disagreement is surfaced as information about the fixture,
+never averaged away to make one confident-looking number.
+
+### Three bugs found while building it
+
+1. **Dixon-Coles moved probability mass and never put it back.** The correction multiplicatively
+   shifts four cells, and the docstring said "renormalises" while the code did not. The grid
+   summed to 0.9982 at ρ = −0.11, so every 1X2 figure inherited that error. This is the
+   failure mode where the comment is the only thing asserting the invariant.
+
+2. **Elo abstained in the app while passing its own tests.** `build_elo_ratings()` required a
+   `status` field, but the production query selects only the columns it needs and `status` is
+   not one of them — so every row was discarded and Elo silently never ran. Tests supplied the
+   field by hand and therefore never saw it. Measured before the fix: 31 finished matches in
+   the store, 0 ratings produced.
+
+3. **The shots-on-target refinement was a no-op that advertised itself.** It called
+   `_strength()` without a sample size, and that function returns exactly `1.0` when the count
+   is zero — so the adjustment never fired while the note claimed the rates had been adjusted.
+   Fixed, and measured honestly: on a simulated league where shots carry more signal than
+   goals, log loss moved 1.0781 → 1.0780. It is enabled because the note must be true, not
+   because a gain is established. The note is now emitted only when a number actually moved.
+
+### Gate S5 — met, with one qualification
+
+* each model is independently reproducible from the same feature set — ✅ identical output on
+  repeated runs, asserted in `tests/test_models.py`
+* the ensemble is used only where out-of-sample testing beats the best single model — ✅ and
+  the current verdict is *not justified*, which the code obeys rather than overrides
+
+The qualification: the evidence above comes from simulated leagues, because the sandbox has no
+outbound network and no live provider response has been exercised. The harness is real; the
+verdict must be re-run on stored real results once the deployed app has them.

@@ -40,6 +40,12 @@ jobs:
       - name: Market readiness and team fairness
         run: python tests/test_markets.py
 
+      # The four model families, their disagreement measure, and the ensemble gate. The
+      # important assertions here are negative ones: a model with no evidence abstains, and
+      # an ensemble refuses to average models it has not been told to combine.
+      - name: Model families and ensemble gate
+        run: python tests/test_models.py
+
       # Real Streamlit execution: renders every tab and drives the prediction path on a
       # seeded store. Catches runtime errors that a static import check cannot see.
       - name: App smoke test (all tabs)

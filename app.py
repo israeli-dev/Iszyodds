@@ -350,6 +350,48 @@ def render_prediction(result, fixture):
             })
         st.dataframe(rows_m, width="stretch", hide_index=True)
 
+    # --- how the models compare ---
+    # Every model is shown with its own answer. The headline numbers above are the model the
+    # backtest currently favours; the others are here because a single number hides the fact
+    # that independent methods can reasonably disagree about a fixture.
+    model_payload = prediction.get("models") or {}
+    if model_payload:
+        with st.expander("Model comparison", expanded=False):
+            friendly = {
+                "poisson": "Poisson (goals)",
+                "dixon_coles": "Dixon-Coles (low scores)",
+                "elo": "Elo (results only)",
+                "baseline": "League baseline",
+            }
+            comp = []
+            for name, m in model_payload.items():
+                mp = m.get("probabilities") or {}
+                if not all(k in mp for k in ("home_win", "draw", "away_win")):
+                    continue
+                comp.append({
+                    "Model": friendly.get(name, name),
+                    "Home %": round(mp["home_win"] * 100, 1),
+                    "Draw %": round(mp["draw"] * 100, 1),
+                    "Away %": round(mp["away_win"] * 100, 1),
+                })
+            if comp:
+                st.dataframe(comp, width="stretch", hide_index=True)
+
+            spread = prediction.get("disagreement") or {}
+            if spread.get("available"):
+                level = spread.get("level")
+                worst = spread.get("max_spread") or 0.0
+                st.markdown(
+                    f"Agreement: **{level}** - the models are up to "
+                    f"{worst * 100:.1f} points apart on the most contested outcome."
+                )
+                if level == "high":
+                    st.caption("Treat this fixture with caution: independent methods reach "
+                               "noticeably different conclusions here.")
+            abstained = prediction.get("models_abstained") or {}
+            for name, reason in abstained.items():
+                st.caption(f"{friendly.get(name, name)} did not run: {reason}")
+
     # --- scorelines ---
     left, right = st.columns([3, 2])
     with left:

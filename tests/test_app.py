@@ -152,6 +152,22 @@ def main() -> int:
             check(any("Scoreline" in str(df.value) for df in at3.dataframe),
                   "scoreline table is shown")
 
+            # The model comparison panel: independent methods must be visible, not hidden
+            # behind the single number the app reports.
+            model_frames = [df.value for df in at3.dataframe
+                            if "Model" in str(getattr(df.value, "columns", []))]
+            check(bool(model_frames), "model comparison table is shown")
+            if model_frames:
+                shown = " ".join(str(v) for v in model_frames[0].values.flatten())
+                for family in ("Poisson", "Dixon-Coles"):
+                    check(family in shown, f"'{family}' appears in the comparison")
+            markdown_all = " ".join(str(m.value) for m in at3.markdown)
+            check("Agreement" in markdown_all,
+                  "the models' level of agreement is stated, not left implicit")
+            # No instruction or specification text in the UI.
+            check("Phase" not in markdown_all and "directive" not in markdown_all.lower(),
+                  "no spec text leaks into the interface")
+
     print("\n=== the day card works from stored data when the provider is down ===")
     at4 = run_app()
     import datetime
