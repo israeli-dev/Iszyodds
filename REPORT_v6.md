@@ -265,6 +265,28 @@ sidebar reports missing configuration, a seeded fixture loads by id and predicts
 with all required markets and scorelines on screen, and the day card still works from stored
 data when the provider is unreachable — labelled as stale.
 
+### Two bugs found while closing out the report
+
+Writing up the limitations section prompted a re-read of `fixture_statistics()`, which
+found a defect that no test had caught:
+
+1. **Statistics were all attributed to the home team.** The side guard was
+   `row.get("team", {}).get("id")`, which is always truthy, so the away side was never
+   populated. The store then wrote a half-empty record with no error anywhere. Fixed by
+   matching rows on the team id the response actually carries, which also makes the result
+   independent of row order — verified by reversing the order in the test.
+
+2. **A schema/constant drift with the same silent signature.** `STAT_COLUMNS` and the
+   `CREATE TABLE` statement are two lists of the same names; adding a field to one produced
+   `table match_stats has no column named ...` — but only on a database that already
+   existed, after the request had been spent. There is now a migration on connect that adds
+   missing columns in place, plus a deploy check that the two lists agree and that an
+   older database is migrated rather than broken.
+
+Both are the same class of failure: no exception, no wrong number to notice, just a record
+that looks complete and is not. That is why they are regression-tested rather than merely
+fixed.
+
 ### Live server
 
 `streamlit run app.py` on `0.0.0.0:8501`, `/healthz` returns HTTP 200.
@@ -289,10 +311,13 @@ Stated plainly, because an app that oversells is worse than none.
   response shapes, status codes, quota headers) and against stubbed fixtures that reproduce
   that contract. The first real call should be made with "Test the connection" in the
   sidebar.
-- **`fixture_statistics()` home/away detection** relies on response ordering, because the
-  endpoint does not label the sides. The ordering is documented as home-then-away, but
-  matching on team id against the canonical fixture would be strictly safer and is the
-  recommended next change.
+- ~~`fixture_statistics()` home/away detection relies on response ordering~~ — **fixed**.
+  The endpoint does label each row with a team id; the client was ignoring it. Worse, the
+  guard it used instead (`row.get("team", {}).get("id")`) is always truthy, so *every* row
+  was filed as the home side and the away side came back empty. Nothing raised: the store
+  wrote a complete-looking record with half the statistics missing. Rows are now matched by
+  team id against the canonical fixture, so response order is irrelevant, and a positional
+  fallback is explicitly flagged as inferred. Covered by a regression test.
 
 ---
 

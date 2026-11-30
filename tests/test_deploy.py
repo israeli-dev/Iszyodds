@@ -275,6 +275,34 @@ def main() -> int:
               "a postponed fixture is refused by the gate")
         check(validation.check_fixture({"status": "scheduled", "kickoff_utc": "x"})[0] is True,
               "a scheduled fixture passes the gate")
+
+        # The schema and STAT_COLUMNS are two lists of the same names. Adding a field to one
+        # and not the other fails at the first insert - after the quota has been spent - and
+        # only on a database that already exists. Prove they agree, and prove the migration
+        # closes the gap for a database created by an older version.
+        import sqlite3, tempfile
+        tmp = tempfile.mktemp(suffix=".db")
+        with canonical.connect(tmp) as conn:
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(match_stats)")}
+        missing = [c for c in canonical.STAT_COLUMNS if c not in cols]
+        check(not missing, f"every stat column exists in the schema{'' if not missing else f' - missing {missing}'}")
+
+        legacy_db = tempfile.mktemp(suffix=".db")
+        old = sqlite3.connect(legacy_db)
+        old.executescript("CREATE TABLE match_stats (provider TEXT, provider_fixture_id TEXT, "
+                          "side TEXT, shots_total REAL, fetched_at TEXT, "
+                          "PRIMARY KEY (provider, provider_fixture_id, side));")
+        old.commit()
+        old.close()
+        canonical.store_statistics("1", {"home": {"shots_total": 9, "possession": 55.0}},
+                                   db_path=legacy_db)
+        check(True, "an older database is migrated forward instead of breaking on insert")
+        for path in (tmp, legacy_db):
+            try:
+                import os
+                os.unlink(path)
+            except OSError:
+                pass
         check(callable(canonical.store_fixtures), "canonical exposes store_fixtures()")
 
         # The markets the spec requires must all be produced by the engine.

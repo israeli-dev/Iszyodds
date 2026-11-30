@@ -97,6 +97,7 @@ CREATE TABLE IF NOT EXISTS match_stats (
     saves               REAL,
     passes_total        REAL,
     passes_accurate     REAL,
+    passes_pct          REAL,
     fetched_at          TEXT,
     PRIMARY KEY (provider, provider_fixture_id, side)
 );
@@ -140,7 +141,7 @@ FIXTURE_COLUMNS = (
 STAT_COLUMNS = (
     "shots_total", "shots_on_target", "shots_off_target", "shots_inside_box",
     "shots_outside_box", "shots_blocked", "possession", "corners", "fouls", "offsides",
-    "yellow_cards", "red_cards", "saves", "passes_total", "passes_accurate",
+    "yellow_cards", "red_cards", "saves", "passes_total", "passes_accurate", "passes_pct",
 )
 
 
@@ -148,14 +149,37 @@ def utc_now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _migrate(conn):
+    """Add any stat columns that a newer version expects but an older database lacks.
+
+    The schema above and STAT_COLUMNS are two lists of the same names, and adding a field
+    to one and forgetting the other produces `table match_stats has no column named ...`
+    at the first insert - after the data has been fetched and the quota spent. Worse, it
+    only happens on an EXISTING database, so a fresh checkout looks fine and the deployed
+    app breaks.
+
+    SQLite can add a column in place, so this runs on every connect: cheap, idempotent, and
+    it keeps an old iszyodds.db usable instead of forcing the user to delete it.
+    """
+    tables = {r["name"] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    if "match_stats" not in tables:
+        return
+    existing = {r["name"] for r in conn.execute("PRAGMA table_info(match_stats)").fetchall()}
+    for column in STAT_COLUMNS:
+        if column not in existing:
+            conn.execute(f"ALTER TABLE match_stats ADD COLUMN {column} REAL")
+
+
 @contextmanager
 def connect(db_path=None):
-    """Open the database, creating the schema on first use."""
+    """Open the database, creating the schema on first use and migrating it forward."""
     path = pathlib.Path(db_path or DB_PATH)
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     try:
         conn.executescript(SCHEMA)
+        _migrate(conn)
         yield conn
         conn.commit()
     finally:

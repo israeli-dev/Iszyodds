@@ -119,7 +119,7 @@ class FakeProvider:
         out.sort(key=lambda f: f["kickoff_utc"], reverse=True)
         return (out[:last] if last else out), ""
 
-    def fixture_statistics(self, fixture_id):
+    def fixture_statistics(self, fixture_id, home_team_id=None, away_team_id=None):
         self.stat_calls += 1
         fid = int(fixture_id)
         if fid in self.stats_missing_for:
@@ -307,6 +307,39 @@ def main() -> int:
         check(ok2, f"faithful prose accepted ({why2 or 'clean'})")
         check(explain.explain(r1["prediction"], r1["fixture"], key=None)[0] is None,
               "no key -> no explanation, prediction unaffected")
+
+    print("\n=== 12b. statistics are attributed to the right team (regression) ===")
+    # A silent data-loss bug: the side-detection guard was always truthy, so every provider
+    # row was filed as the HOME team and the away side came back empty. Nothing raised, and
+    # the store wrote a complete-looking record with half the data missing. The rows carry a
+    # team id, so they must be matched by id and not by their order in the response.
+    doc_rows = [
+        {"team": {"id": 463}, "statistics": [{"type": "Total Shots", "value": 9},
+                                             {"type": "Ball Possession", "value": "32%"}]},
+        {"team": {"id": 464}, "statistics": [{"type": "Total Shots", "value": 18},
+                                             {"type": "Ball Possession", "value": "68%"}]},
+    ]
+    stats = provider.fixture_statistics.__module__  # placeholder to keep the name in scope
+    import provider_apifootball as real_provider
+    original_get = real_provider._get
+    real_provider._get = lambda *a, **k: ({"response": doc_rows}, "")
+    real_provider._CACHE.clear()
+    try:
+        # home is 464 and appears SECOND: order-based matching would swap the sides
+        parsed, _ = real_provider.fixture_statistics(1, home_team_id=464, away_team_id=463)
+        check(parsed["home"]["shots_total"] == 18,
+              f"home statistics follow the team id, not the row order ({parsed['home']['shots_total']})")
+        check(parsed["away"]["shots_total"] == 9,
+              f"away statistics are populated, not left empty ({parsed['away'].get('shots_total')})")
+        check(not parsed.get("_sides_inferred"), "id-matched rows are marked as certain")
+
+        # with no ids the documented order is used, and the record is flagged as inferred
+        inferred, _ = real_provider.fixture_statistics(1)
+        check(inferred.get("_sides_inferred") is True,
+              "positional matching is flagged so a caller does not trust it blindly")
+    finally:
+        real_provider._get = original_get
+        real_provider._CACHE.clear()
 
     print("\n=== 13. the legacy engine is preserved untouched (Phase 1) ===")
     legacy = ROOT / "legacy" / "prediction_engine_v4_legacy.py"

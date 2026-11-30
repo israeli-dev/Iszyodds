@@ -107,7 +107,12 @@ def sync_team_history(team_id, season, before=None, db_path=None, depth=HISTORY_
         if canonical.stats_attempted(fid, db_path=db_path) == "empty":
             stats_gaps += 1
             continue
-        stats, why = provider.fixture_statistics(fid)
+        # Pass the canonical fixture's own team ids so the provider's rows can be matched
+        # by identity instead of by position. Positional matching silently assigned every
+        # row to the home side, which is exactly the kind of failure that produces a
+        # complete-looking record with half of it missing.
+        stats, why = provider.fixture_statistics(
+            fid, home_team_id=fx.get("home_team_id"), away_team_id=fx.get("away_team_id"))
         if stats:
             canonical.store_statistics(fid, stats, db_path=db_path)
             canonical.mark_stats_attempt(fid, "stored", db_path=db_path)

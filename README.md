@@ -182,6 +182,9 @@ handling and the hallucination filter.
 
 Stated plainly, because a prediction app that oversells is worse than none:
 
+- **Statistics are matched to the right team by id, not by position.** The provider
+  labels each row with a team id; the client uses it, so a change in response ordering
+  cannot silently swap a side's numbers.
 - **It does not know team news.** Injuries and lineups are available from the provider in
   `provider_apifootball.py`, but they are not yet inputs to the model.
 - **It does not suggest stakes.** A stake needs a real price and a measured edge; neither is

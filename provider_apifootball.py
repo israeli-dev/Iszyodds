@@ -335,6 +335,7 @@ STAT_KEYS = {
     "Goalkeeper Saves": "saves",
     "Total passes": "passes_total",
     "Passes accurate": "passes_accurate",
+    "Passes %": "passes_pct",
 }
 
 
@@ -357,11 +358,30 @@ def _num(value):
         return None
 
 
-def fixture_statistics(fixture_id):
+def fixture_statistics(fixture_id, home_team_id=None, away_team_id=None):
     """Per-team statistics for one completed match. Returns (dict, reason).
 
     Shape: {"home": {shots_total: 12, ...}, "away": {...}}
-    Fields the provider does not supply are simply absent from the inner dicts.
+    Fields the provider does not publish are simply absent from the inner dicts.
+
+    THE SIDE PROBLEM, AND WHY IT IS SOLVED THIS WAY
+    -----------------------------------------------
+    Each response row looks like
+
+        {"team": {"id": 463, "name": "Aldosivi"}, "statistics": [{"type": ..., "value": ...}]}
+
+    so the row DOES say which team it describes - but only as a team id, and only useful if
+    you know which of the two ids is the home side. The documented order is home first, and
+    an earlier version of this function relied on that. It was wrong in a way that failed
+    silently: the guard `row.get("team", {}).get("id")` is always truthy, so every row was
+    filed under "home" and the away side was left empty. The store then wrote a complete
+    home row and no away row, and the away team's shot statistics disappeared with no error
+    anywhere.
+
+    So the caller passes the canonical fixture's team ids, which it already has, and the
+    rows are matched by id. Ordering is now irrelevant. If the ids are not supplied, the
+    documented order is used as a fallback and the result is marked `_sides_inferred` so
+    the caller can be suspicious of it rather than trusting a guess.
     """
     data, reason = _get("/fixtures/statistics", {"fixture": fixture_id}, ttl=CACHE_TTL_STATIC)
     if data is None:
@@ -369,23 +389,55 @@ def fixture_statistics(fixture_id):
     rows = data.get("response") or []
     if not rows:
         return None, "no statistics published for this fixture"
+
     out = {"home": {}, "away": {}}
-    for row in rows:
-        side = "home" if row.get("team", {}).get("id") else "away"
-        # The provider does not label sides directly; order is home then away, so fall back
-        # to position when the id cannot be matched (handled by the caller's fixture record).
-        for stat in row.get("statistics") or []:
-            field = STAT_KEYS.get(stat.get("type"))
-            if field:
-                out[side][field] = _num(stat.get("value"))
-    if not out["home"] and len(rows) == 2:
-        # Positional fallback: first block is the home team, second is the away team.
+    sides_inferred = True
+
+    if home_team_id is not None and away_team_id is not None:
+        by_id = {}
+        for row in rows:
+            team_id = ((row.get("team") or {}).get("id"))
+            if team_id is None:
+                continue
+            by_id[str(team_id)] = row
+        home_row = by_id.get(str(home_team_id))
+        away_row = by_id.get(str(away_team_id))
+        if home_row is not None and away_row is not None:
+            sides_inferred = False
+            for side, row in (("home", home_row), ("away", away_row)):
+                out[side] = _stats_from_row(row)
+        elif home_row is not None or away_row is not None:
+            # One side matched. Use the positional row for the other ONLY as a last resort,
+            # and keep the flag set so the caller knows.
+            unmatched = away_row is None and home_row is not None
+            other = [r for r in rows if r is not home_row]
+            if unmatched and other:
+                out["home"] = _stats_from_row(home_row)
+                out["away"] = _stats_from_row(other[0])
+            elif not unmatched and away_row is not None:
+                other = [r for r in rows if r is not away_row]
+                if other:
+                    out["home"] = _stats_from_row(other[0])
+                    out["away"] = _stats_from_row(away_row)
+
+    if not out["home"] and not out["away"]:
+        # Documented order: first block is home, second is away.
         for side, row in zip(("home", "away"), rows):
-            for stat in row.get("statistics") or []:
-                field = STAT_KEYS.get(stat.get("type"))
-                if field:
-                    out[side][field] = _num(stat.get("value"))
+            out[side] = _stats_from_row(row)
+
+    if sides_inferred:
+        out["_sides_inferred"] = True
     return out, ""
+
+
+def _stats_from_row(row):
+    """Flatten one provider statistics row into {field: number}."""
+    fields = {}
+    for stat in row.get("statistics") or []:
+        field = STAT_KEYS.get(stat.get("type"))
+        if field:
+            fields[field] = _num(stat.get("value"))
+    return fields
 
 
 # ---------- D. teams ----------
