@@ -548,6 +548,38 @@ def render_prediction(result, fixture):
             st.caption(f"No summary. {result.get('explanation_note') or 'not requested'} "
                        f"The prediction above does not depend on it.")
 
+    # --- the snapshot: what was recorded, and can it be reproduced? ---
+    snap_status = result.get("snapshot_status")
+    if snap_status:
+        with st.expander("Prediction record"):
+            marks = {
+                "created": ("Recorded", "This prediction has been stored and cannot be "
+                                        "changed afterwards."),
+                "existing": ("Already recorded", "This exact prediction was stored earlier; "
+                                                 "the stored copy is unchanged."),
+                "refused": ("Not recorded", "There was no prediction to record."),
+                "error": ("Not recorded", "The prediction stands, but it could not be "
+                                          "written to the record."),
+            }
+            label, explanation = marks.get(snap_status, (snap_status, ""))
+            st.markdown(f"**{label}**")
+            if explanation:
+                st.caption(explanation)
+            fingerprint = result.get("snapshot_fingerprint")
+            if fingerprint:
+                st.caption(f"Record identity: `{fingerprint[:16]}…` — derived from the "
+                           f"inputs and model versions, not the result.")
+            repro = result.get("reproducibility") or {}
+            if repro.get("status") == "MATCH":
+                st.success("Re-running this prediction with the same inputs reproduced the "
+                           "same numbers exactly.")
+            elif repro.get("status") == "MISMATCH":
+                st.warning("Re-running produced different numbers for the same inputs. The "
+                           "stored record is kept as it was; this is reported, not "
+                           "corrected.")
+            if result.get("reproducibility_warning"):
+                st.caption(result["reproducibility_warning"])
+
     with st.expander("Full calculation record"):
         st.json({"model_version": prediction.get("model_version"),
                  "generated_at": prediction.get("generated_at"),

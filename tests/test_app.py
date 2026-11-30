@@ -191,6 +191,11 @@ def main() -> int:
                   "model agreement is shown separately")
             check("Calibration" in metric_labels,
                   "calibration is shown separately")
+
+            # Every prediction is recorded, and the record says so.
+            record_text = " ".join(str(m.value) for m in at3.markdown)
+            check("Recorded" in record_text or "Already recorded" in record_text,
+                  "the prediction record is visible on screen")
             check("Markets available" in metric_labels,
                   "market readiness is shown separately")
             # No instruction or specification text in the UI.

@@ -136,6 +136,48 @@ CREATE TABLE IF NOT EXISTS stats_attempts (
     PRIMARY KEY (provider, provider_fixture_id)
 );
 
+-- Immutable prediction snapshots (Phase 12).
+--
+-- A prediction that can be recomputed is a prediction that can quietly become a different
+-- prediction. Each row is written once with the inputs and model versions that produced it,
+-- so "what did you say, and when?" has an answer that does not depend on the current code.
+--
+-- The fingerprint is over the INPUTS and VERSIONS, not the output: it identifies the
+-- question asked. Two identical questions must give the same answer, and if they do not,
+-- that is a determinism bug worth failing loudly rather than a history worth accumulating.
+CREATE TABLE IF NOT EXISTS prediction_snapshots (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    fingerprint         TEXT    NOT NULL UNIQUE,
+    fixture_id          TEXT    NOT NULL,
+    provider            TEXT,
+    format              TEXT,
+    versions            TEXT,          -- JSON: every version string that can change output
+    window              INTEGER,
+    features            TEXT,          -- JSON: the exact inputs, full precision
+    headline            TEXT,          -- JSON: the numbers a person actually reads
+    created_at          TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_snapshots_fixture
+    ON prediction_snapshots (fixture_id, provider);
+
+-- Immutability enforced by the database, not only by the module.
+--
+-- application code is the wrong layer for "history must not change": the guarantee has to
+-- survive a future caller, a migration script, or a well-meaning cleanup. A trigger cannot
+-- be forgotten.
+CREATE TRIGGER IF NOT EXISTS snapshots_no_update
+BEFORE UPDATE ON prediction_snapshots
+BEGIN
+    SELECT RAISE(ABORT, 'prediction snapshots are immutable: history is never rewritten');
+END;
+
+CREATE TRIGGER IF NOT EXISTS snapshots_no_delete
+BEFORE DELETE ON prediction_snapshots
+BEGIN
+    SELECT RAISE(ABORT, 'prediction snapshots are immutable: history is never deleted');
+END;
+
 CREATE TABLE IF NOT EXISTS sync_log (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     started_at  TEXT,

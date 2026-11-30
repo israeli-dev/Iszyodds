@@ -41,7 +41,7 @@ ROOT = Path(__file__).resolve().parent.parent
 LOCAL_MODULES = {
     "provider_apifootball", "canonical", "features", "predictor", "explain",
     "pipeline", "backtest", "validation", "acquisition", "markets", "models",
-    "evidence", "eligibility", "calibration",
+    "evidence", "eligibility", "calibration", "snapshots",
 }
 
 # Modules retired in v6.0.0. They still exist under legacy/ for reference, but a top-level
@@ -54,7 +54,7 @@ FAILED: list[str] = []
 SHIPPING_FILES = (
     "app.py", "provider_apifootball.py", "canonical.py", "features.py",
     "predictor.py", "explain.py", "pipeline.py", "backtest.py", "validation.py",
-    "acquisition.py", "markets.py", "models.py", "evidence.py", "eligibility.py", "calibration.py",
+    "acquisition.py", "markets.py", "models.py", "evidence.py", "eligibility.py", "calibration.py", "snapshots.py",
 )
 
 
@@ -275,6 +275,18 @@ def main() -> int:
         # The rule that stops a language model relabelling its own output as verified.
         check(evidence.is_usable(evidence.CONFLICTED) is False,
               "a conflicted value can never be used as model input")
+
+        # ---- snapshots make predictions auditable ----
+        import snapshots
+        for cap in ("fingerprint", "store", "get", "for_fixture", "verify",
+                    "compare_versions", "model_versions", "spec", "count"):
+            check(callable(getattr(snapshots, cap, None)), f"snapshots exposes {cap}()")
+        check(snapshots.model_versions().get("predictor"),
+              "the snapshot contract pins the predictor version")
+        # Immutability must be enforced by the store, not only by the calling code.
+        check("snapshots_no_update" in str(
+            open(Path(ROOT) / "canonical.py", encoding="utf-8").read()),
+              "the database blocks snapshot updates")
 
         # ---- calibration keeps probability and quality apart ----
         import calibration
