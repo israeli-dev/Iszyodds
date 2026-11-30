@@ -69,20 +69,20 @@ def real_game(date, venue, goals, shots=12, sot=5, poss=52, xg=1.4, elo=1700, re
 def main() -> int:
     print("=== 1. two independent models that agree -> consensus-checked ===")
     games, report = consensus.merge_sources({
-        "ollama": [real_game("2026-11-01", "home", 2)],
-        "cloud-llm": [real_game("2026-11-01", "home", 2, shots=14, sot=6)],
+        "groq": [real_game("2026-11-01", "home", 2)],
+        "gemini": [real_game("2026-11-01", "home", 2, shots=14, sot=6)],
     })
     check(len(games) == 1, f"one game merged (got {len(games)})")
     if games:
         check(games[0]["source"] == consensus.CONSENSUS_CHECKED,
               f"labelled {games[0]['source']} (expected consensus-checked)")
-        check(set(games[0]["contributors"]) == {"ollama", "cloud-llm"},
+        check(set(games[0]["contributors"]) == {"groq", "gemini"},
               f"both models credited ({games[0]['contributors']})")
 
     print("\n=== 2. agreement + matching open-data anchor -> consensus-verified ===")
     games, report = consensus.merge_sources(
-        {"ollama": [real_game("2026-11-02", "home", 1)],
-         "cloud-llm": [real_game("2026-11-02", "home", 1)]},
+        {"groq": [real_game("2026-11-02", "home", 1)],
+         "gemini": [real_game("2026-11-02", "home", 1)]},
         anchor_goals={"2026-11-02": 1},
     )
     check(len(games) == 1 and games[0]["source"] == consensus.CONSENSUS_VERIFIED,
@@ -93,8 +93,8 @@ def main() -> int:
 
     print("\n=== 3. models disagree with the anchor -> game DROPPED, not averaged ===")
     games, report = consensus.merge_sources(
-        {"ollama": [real_game("2026-11-03", "home", 3)],
-         "cloud-llm": [real_game("2026-11-03", "home", 3)]},
+        {"groq": [real_game("2026-11-03", "home", 3)],
+         "gemini": [real_game("2026-11-03", "home", 3)]},
         anchor_goals={"2026-11-03": 0},
     )
     check(games == [], f"game dropped (got {len(games)} games)")
@@ -105,8 +105,8 @@ def main() -> int:
     # v5.1.0: hiding the match made the app show nothing at all, which is less useful and
     # no more honest. The disagreement is now LABELLED - weakest tier, never verified.
     games, report = consensus.merge_sources({
-        "ollama": [real_game("2026-11-04", "home", 2)],
-        "cloud-llm": [real_game("2026-11-04", "home", 0)],
+        "groq": [real_game("2026-11-04", "home", 2)],
+        "gemini": [real_game("2026-11-04", "home", 0)],
     })
     check(len(games) == 1, f"game kept, not hidden (got {len(games)})")
     if games:
@@ -121,8 +121,8 @@ def main() -> int:
 
     print("\n=== 4b. a clear majority is cross-checked, not disputed ===")
     games, _ = consensus.merge_sources({
-        "ollama": [real_game("2026-11-11", "home", 2)],
-        "cloud-llm": [real_game("2026-11-11", "home", 2)],
+        "groq": [real_game("2026-11-11", "home", 2)],
+        "gemini": [real_game("2026-11-11", "home", 2)],
         "third": [real_game("2026-11-11", "home", 0)],
     })
     check(len(games) == 1 and games[0]["source"] == consensus.CONSENSUS_CHECKED,
@@ -154,7 +154,7 @@ def main() -> int:
     check(stake <= 5.0, f"stake capped at 0.5% ({stake})")
 
     print("\n=== 5. one model only -> consensus-single (never 'verified') ===")
-    games, report = consensus.merge_sources({"ollama": [real_game("2026-11-05", "away", 1)]})
+    games, report = consensus.merge_sources({"groq": [real_game("2026-11-05", "away", 1)]})
     check(len(games) == 1 and games[0]["source"] == consensus.CONSENSUS_SINGLE,
           f"labelled {games[0]['source'] if games else 'nothing'} (expected consensus-single)")
     if games:
@@ -167,7 +167,7 @@ def main() -> int:
         ("possession of 250%", game("2026-11-08", "home", 1, shots=9, sot=3, poss=250)),
     ]
     for label, bad in impossible:
-        games, report = consensus.merge_sources({"ollama": [bad], "cloud-llm": [bad]})
+        games, report = consensus.merge_sources({"groq": [bad], "gemini": [bad]})
         check(games == [], f"rejected: {label}")
 
     print("\n=== 7. detail nobody confirms is flagged, detail nobody has stays None ===")
@@ -175,8 +175,8 @@ def main() -> int:
     # is confirmed (two sources agree) but the detail is NOT - one model said it, nothing
     # checked it. That difference must stay visible instead of becoming a silent average.
     games, _ = consensus.merge_sources({
-        "ollama": [real_game("2026-11-09", "home", 2)],
-        "cloud-llm": [game("2026-11-09", "home", 2)],  # same result, no detail at all
+        "groq": [real_game("2026-11-09", "home", 2)],
+        "gemini": [game("2026-11-09", "home", 2)],  # same result, no detail at all
     })
     check(len(games) == 1, "the result still merges (it is the part both sources agree on)")
     if games:
@@ -188,8 +188,8 @@ def main() -> int:
               "fields a source did provide are not also listed as missing")
 
     games, _ = consensus.merge_sources({
-        "ollama": [game("2026-11-10", "home", 1)],      # no detail from anyone
-        "cloud-llm": [game("2026-11-10", "home", 1)],
+        "groq": [game("2026-11-10", "home", 1)],      # no detail from anyone
+        "gemini": [game("2026-11-10", "home", 1)],
     })
     if games:
         g = games[0]

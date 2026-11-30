@@ -119,6 +119,18 @@ def main() -> int:
               f"{fname}: no API-Football key/client"
               if not hits else f"{fname}: still references API-Football {hits}")
 
+    print("\n=== 3b. no local-model path (v5.2.0) ===")
+    # Ollama was removed because on a hosted app localhost is the SERVER, not the user's
+    # machine - the probe could only ever fail. A stray localhost call would reintroduce a
+    # guaranteed failure (and a hang) on every page load.
+    ollama_markers = ("localhost:11434", "127.0.0.1:11434", "ollama run", "try_ollama")
+    for fname in ("app.py", "v3_logic.py", "data_fetcher_v4_3_2.py", "sources.py", "consensus.py"):
+        text = (ROOT / fname).read_text(encoding="utf-8")
+        hits = [m for m in ollama_markers if m in text]
+        check(not hits,
+              f"{fname}: no local-model (Ollama) path"
+              if not hits else f"{fname}: still references the local model {hits}")
+
     print("\n=== 4. modules import cleanly together ===")
     sys.path.insert(0, str(ROOT))
     try:

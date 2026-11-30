@@ -19,7 +19,7 @@ fetch_team_data() is the function the app calls for team form. Since v5.0.0 ther
 football-website stats API: the SAME question is put to several independent model families
 and the answers are audited against free open data (sources.py) by consensus.py:
 
-    recall (Ollama)  +  recall (cloud LLM)  ->  merge  ->  audit vs open-data anchor
+    recall (cloud LLM) + open-data anchor    ->  merge  ->  audit
                                                           |
                                        no agreement, no anchor -> FLAG (no prediction)
 
@@ -52,7 +52,7 @@ when the data was not good enough to predict with.
 # What each import is for:
 #   pathlib  -> cross-platform file paths (CACHE_FILE and the *.csv logs below)
 #   json     -> read/write cache files and parse LLM responses
-#   requests -> HTTP calls to Groq, Gemini, local Ollama and the open-data providers
+#   requests -> HTTP calls to Groq, Gemini and the open-data providers
 #   csv      -> append prediction/flag rows to the history files
 #   re       -> pull JSON out of LLM text, validate dates
 #   random + hashlib -> deterministic "synthetic" data when nothing else works
@@ -322,14 +322,8 @@ def kickoff_times(iso_str):
 # design and is not on the strict data path any more.
 
 # A "system prompt" is an instruction message the model reads before the user's question.
-# It sets the role and the output format. Ollama is an app that runs LLMs locally, so this
-# path costs nothing and works offline.
-OLLAMA_SYSTEM_PROMPT_V4_3 = """
-You are IszyOdds V4.3 Data Verifier - You are a STRICT JSON API, not a chatbot.
-Return ONLY valid JSON. If you do not have REAL VERIFIED data for the requested games,
-return {"error": "INADEQUATE_DATA", "reason": "...", "flag": "FLAGGED - INADEQUATE"}.
-Never fabricate statistics.
-"""
+# It sets the role and the output format. (v5.2.0: the local-Ollama path and its unused
+# strict-mode prompt are gone; every model call now goes to a hosted API.)
 
 # LENIENT mode prompt - hallucination / estimation is explicitly allowed (NEVER labelled verified).
 # The placeholders @N@ / @VENUE@ / @ASOF@ are filled in by _lenient_prompt() below. Keeping
@@ -395,28 +389,12 @@ def _lenient_prompt(team, venue, games_played, before=None):
 # Both return the same 5-tuple, and a failure is never an exception - it is
 # (None, [], "what went wrong", detail, True) so the chain can simply move to the next source.
 
-def try_ollama_lenient(team, venue, games_played, before=None):
-    try:
-        sys_p, user_prompt = _lenient_prompt(team, venue, games_played, before)
-        # Ollama listens on port 11434 by default. A short timeout (25s) keeps the UI
-        # responsive: an offline model should fail fast rather than hang the whole page.
-        r = requests.post("http://localhost:11434/api/chat", json={
-            "model": "llama3.2",
-            "messages": [{"role": "system", "content": sys_p}, {"role": "user", "content": user_prompt}],
-            "stream": False,
-            "options": {"temperature": 0.4, "top_p": 0.9, "num_predict": 2500}
-        }, timeout=25)
-        if r.status_code != 200:
-            return None, [], f"Ollama HTTP {r.status_code}", "", True
-        content = r.json().get("message", {}).get("content", "").strip()
-        return parse_llm_lenient(content, team, venue, games_played, "ollama-local", before=before)
-    except Exception as e:
-        return None, [], f"Ollama not available: {e}", "", True
-
 def try_groq_lenient(team, venue, games_played, groq_key, before=None):
-    """Cloud LLM lenient stats: Groq first, Gemini Flash as fallback. Returns the usual 5-tuple."""
-    # Thin wrapper around _cloud_chat (Groq first, Gemini Flash as fallback) that adds the
-    # lenient stats prompt. Same 5-tuple contract as try_ollama_lenient above.
+    """Recall from Groq ONLY (no Gemini fallback). Returns the usual 5-tuple.
+
+    Kept for callers that just want "a cloud answer". The data chain uses
+    try_groq_only_lenient / try_gemini_only_lenient so each family is a separate source.
+    """
     if not groq_key and not get_gemini_key():
         return None, [], "cloud LLM keys missing (GROQ_API_KEY / GOOGLE_API_KEY)", "", True
     sys_p, user_prompt = _lenient_prompt(team, venue, games_played, before)
@@ -425,6 +403,37 @@ def try_groq_lenient(team, venue, games_played, groq_key, before=None):
     if content is None:
         return None, [], note, "", True
     return parse_llm_lenient(content.strip(), team, venue, games_played, f"cloud-llm ({note})", before=before)
+
+
+def _one_provider_lenient(team, venue, games_played, before, call, label):
+    """Shared body for the single-provider recall wrappers below."""
+    sys_p, user_prompt = _lenient_prompt(team, venue, games_played, before)
+    content, note = call([{"role": "system", "content": sys_p},
+                          {"role": "user", "content": user_prompt}])
+    if content is None:
+        return None, [], note, "", True
+    return parse_llm_lenient(content.strip(), team, venue, games_played,
+                             f"{label} ({note})", before=before)
+
+
+def try_groq_only_lenient(team, venue, games_played, groq_key, before=None):
+    """Groq alone - one independent source in the consensus."""
+    if not groq_key:
+        return None, [], "no GROQ_API_KEY", "", True
+    return _one_provider_lenient(
+        team, venue, games_played, before,
+        lambda msgs: _groq_chat(msgs, groq_key, max_tokens=2500, temperature=0.4, top_p=0.9),
+        "groq")
+
+
+def try_gemini_only_lenient(team, venue, games_played, gemini_key, before=None):
+    """Gemini alone - a DIFFERENT model family, which is what makes agreement meaningful."""
+    if not gemini_key:
+        return None, [], "no GOOGLE_API_KEY / GEMINI_API_KEY", "", True
+    return _one_provider_lenient(
+        team, venue, games_played, before,
+        lambda msgs: _gemini_chat(msgs, gemini_key, max_tokens=2500, temperature=0.4, top_p=0.9),
+        "gemini")
 
 def _clamp_num(v, lo, hi, default, integer=False):
     # Small numeric helper used by normalize_game_lenient below.
@@ -765,7 +774,7 @@ GENUINE_SOURCE_LABELS = frozenset({
 # Override without touching code with the GROQ_MODELS env var (comma-separated).
 GROQ_MODELS = _env_list("GROQ_MODELS", ["openai/gpt-oss-120b", "openai/gpt-oss-20b"])
 GROQ_LIMIT_HINT = ("Groq free-tier rate limit (HTTP 429 / rate_limit) - daily cap reached, resets 00:00 UTC; "
-                   "falling back to a smaller model, using local Ollama, or waiting for the reset fixes it")
+                   "falling back to a smaller model or waiting for the reset fixes it")
 
 def _groq_chat(messages, groq_key, max_tokens, temperature=0.5, top_p=None):
     """POST to Groq trying each free-tier model in order. Returns (content, note).
@@ -818,7 +827,7 @@ def _groq_chat(messages, groq_key, max_tokens, temperature=0.5, top_p=None):
 # without touching code.
 GEMINI_MODELS = _env_list("GEMINI_MODELS", ["gemini-3.8-flash", "gemini-3.5-flash-lite"])
 GEMINI_LIMIT_HINT = ("Gemini free-tier quota exhausted (HTTP 429 / RESOURCE_EXHAUSTED) - resets daily; "
-                     "trying the next Flash model, Groq, or local Ollama")
+                     "trying the next Flash model, then Groq")
 
 def get_gemini_key():
     """Google AI Studio API key from st.secrets / env / .streamlit/secrets.toml
@@ -906,7 +915,7 @@ def _cloud_chat(messages, groq_key, gemini_key=None, max_tokens=2000, temperatur
     # One function that hides the whole cloud fallback chain: Groq first, Gemini second.
     # Callers only see (content, note). On total failure the note contains BOTH providers'
     # reasons, e.g. "groq HTTP 429 ...; gemini HTTP 429 ...", which the UI shows verbatim so
-    # the user knows whether to wait for the reset or start Ollama locally.
+    # the user knows whether to wait for the reset or add another provider key.
     gemini_key = gemini_key or get_gemini_key()
     if groq_key:
         content, note = _groq_chat(messages, groq_key, max_tokens, temperature, top_p)
@@ -921,22 +930,6 @@ def _cloud_chat(messages, groq_key, gemini_key=None, max_tokens=2000, temperatur
             return content, note
         return None, f"{groq_note}; {note}"
     return None, f"{groq_note}; gemini key missing (GOOGLE_API_KEY/GEMINI_API_KEY)"
-
-def try_ollama_fixtures(date_str, n=15):
-    # Ask the LOCAL model for the day's fixtures. Returns (fixtures, note).
-    # Same shape as try_ollama_lenient, but it lists matches instead of team form.
-    try:
-        sys_p, user_p = _fixtures_prompt(date_str, n)
-        r = requests.post("http://localhost:11434/api/chat", json={
-            "model": "llama3.2",
-            "messages": [{"role": "system", "content": sys_p}, {"role": "user", "content": user_p}],
-            "stream": False, "options": {"temperature": 0.5, "top_p": 0.9, "num_predict": 2000}
-        }, timeout=25)
-        if r.status_code != 200:
-            return None, f"ollama HTTP {r.status_code}"
-        return parse_llm_fixtures(r.json().get("message", {}).get("content", ""), date_str, "ollama-local")
-    except Exception as e:
-        return None, f"ollama unavailable: {e}"
 
 def try_groq_fixtures(date_str, groq_key, n=15):
     """Cloud LLM fixture listing: Groq first, Gemini Flash as fallback. Returns (fixtures, note)."""
@@ -967,15 +960,12 @@ def fetch_day_fixtures(date_str, api_key=None, groq_key=None, mode="lenient", n=
     if real:
         return real, f"Open data: {msg}", "api"
 
-    # No open-data answer. The model may LIST fixtures, but never as verified data.
+    # No open-data answer. The cloud model may LIST fixtures, but never as verified data.
     if mode == "lenient" and n:
-        fx, m1 = try_ollama_fixtures(date_str, n)
-        if fx:
-            return fx, f"AI-mode fixture list ({m1}) - fixtures recalled, not verified", "llm"
         fx, m2 = try_groq_fixtures(date_str, groq_key, n)
         if fx:
             return fx, f"AI-mode fixture list ({m2}) - fixtures recalled, not verified", "llm"
-        return [], f"{msg}; LLM fixture listing unavailable ({m1}; {m2})", "none"
+        return [], f"{msg}; LLM fixture listing unavailable ({m2})", "none"
     return [], msg, "none"
 
 
@@ -1099,22 +1089,30 @@ def fetch_team_data(team, venue, games_played=5, use_llm=True, mode="strict", be
         notes.append(f"models skipped: {len(anchor)} anchored games were enough")
     elif use_llm:
         # ---------- 2) independent recall, only for what the anchor does not cover -------
-        data, _raw, msg, _detail, flagged = try_ollama_lenient(
-            team, venue, games_played, before=before)
-        if data:
-            per_source["ollama"] = data
-        else:
-            notes.append(f"ollama: {msg}")
-
-        if groq_key or get_gemini_key():
-            data, _raw, msg, _detail, flagged = try_groq_lenient(
+        # Groq and Gemini are asked SEPARATELY, not as one failover chain. They are different
+        # model families, so two answers from them is a genuine cross-check; asking one and
+        # falling back to the other would only ever produce a single, unconfirmed voice.
+        # (v5.2.0 replaced local Ollama with this - on a hosted app Ollama is unreachable.)
+        gemini_key = get_gemini_key()
+        if groq_key:
+            data, _raw, msg, _detail, _flagged = try_groq_only_lenient(
                 team, venue, games_played, groq_key, before=before)
             if data:
-                per_source["cloud-llm"] = data
+                per_source["groq"] = data
             else:
-                notes.append(f"cloud: {msg}")
+                notes.append(f"groq: {msg}")
         else:
-            notes.append("cloud: no GROQ_API_KEY / GOOGLE_API_KEY")
+            notes.append("groq: no GROQ_API_KEY")
+
+        if gemini_key:
+            data, _raw, msg, _detail, _flagged = try_gemini_only_lenient(
+                team, venue, games_played, gemini_key, before=before)
+            if data:
+                per_source["gemini"] = data
+            else:
+                notes.append(f"gemini: {msg}")
+        else:
+            notes.append("gemini: no GOOGLE_API_KEY / GEMINI_API_KEY")
 
     if not per_source and not anchor:
         reason = "; ".join(notes) or "LLM path disabled"
@@ -1195,8 +1193,9 @@ def fetch_team_data(team, venue, games_played=5, use_llm=True, mode="strict", be
 def explain_prediction(pred, status, home, away, diff, groq_key=None):
     """Short LLM explanation of an already-computed prediction. Never used for stats.
     Returns text or None. Non-blocking."""
-    # Ask a cloud model (Groq/Gemini) and, failing that, the local one, to explain an
-    # existing prediction. Returns text, or None when nothing is available.
+    # Ask a cloud model (Groq first, then Gemini) to explain an existing prediction.
+    # Returns text, or None when nothing is available. (v5.2.0: the local-Ollama attempt is
+    # gone - it could never answer on a hosted app and only delayed the page.)
     # Note the prompt wording: "reference only typical factors ... do NOT invent any
     # specific statistics". That is what keeps this feature on the right side of the
     # "no fabricated numbers" rule.
@@ -1205,23 +1204,13 @@ def explain_prediction(pred, status, home, away, diff, groq_key=None):
             f"typical factors (form, home advantage, shot quality). Do NOT invent any specific statistics.")
     sys_p = "You are a football analyst. Explain predictions briefly and honestly. Never fabricate statistics."
     try:
-        # Cloud first (fast, always up), local second (works offline). Both are optional:
-        # the two try/except blocks mean this function can only ever return text or None.
+        # Optional by design: the try/except means this function can only ever return text
+        # or None. An explanation is a nicety - it must never block a prediction.
         if groq_key or get_gemini_key():
             content, _note = _cloud_chat([{"role": "system", "content": sys_p}, {"role": "user", "content": user}],
                                          groq_key, max_tokens=220, temperature=0.3)
             if content:
                 return content.strip()
-    except Exception:
-        pass
-    try:
-        r = requests.post("http://localhost:11434/api/chat", json={
-            "model": "llama3.2",
-            "messages": [{"role": "system", "content": sys_p}, {"role": "user", "content": user}],
-            "stream": False, "options": {"temperature": 0.3, "num_predict": 220}
-        }, timeout=15)
-        if r.status_code == 200:
-            return r.json().get("message", {}).get("content", "").strip()
     except Exception:
         pass
     return None
