@@ -1,4 +1,4 @@
-# Iszyodds V5.2.0 — LLM-based, multi-source verified predictions
+# Iszyodds V5.2.1 — LLM-based, multi-source verified predictions
 
 Two ideas drive this version:
 
@@ -141,6 +141,45 @@ mode behind the false form warning).
 
 `thesportsdb` works with **no configuration at all**; `football-data` needs a free token.
 
+## Where do I put my football-data.org token?
+
+Three places work — the app checks them in this order, so any one of them is enough:
+
+| Where | Best for | How |
+| --- | --- | --- |
+| `.streamlit/secrets.toml` | running locally | copy the template, paste the value |
+| Streamlit Cloud dashboard | the deployed app | **Settings → Secrets**, paste the same lines |
+| environment variable | Render / Docker / CI | `export FOOTBALL_DATA_KEY=...` |
+
+**Local, step by step:**
+
+    cp .streamlit/secrets.example.toml .streamlit/secrets.toml
+    # open .streamlit/secrets.toml and replace the placeholder:
+    #   FOOTBALL_DATA_KEY = "your-real-token-here"
+    streamlit run app.py
+
+`secrets.toml` is **git-ignored**; `.streamlit/secrets.example.toml` is the committed
+template (all placeholders, no real values). Never put the real token in the template.
+
+**Streamlit Cloud:** open your app → **⋮ → Settings → Secrets**, then paste:
+
+    FOOTBALL_DATA_KEY = "your-real-token-here"
+
+Save, and the app reboots automatically. Secrets there are per-app and are *not* read from
+the repo, which is exactly why the file must never be committed.
+
+**Verify it — don't assume.** In the sidebar press **🔌 Test the open-data keys**. It makes
+one real request and reports the literal answer, which distinguishes the three failures that
+otherwise look identical:
+
+- ✅ `football-data.org key works (12 competitions visible)` — you are done.
+- ❌ `rejected the key (HTTP 401/403)` — mistyped, or the token is not active yet. Copy it
+  again from **football-data.org/client/admin**; no spaces, and no quotes *inside* the value.
+- ❌ `Rate limited (HTTP 429)` — the free tier allows 10 requests/minute; wait a minute.
+
+A configured-but-broken key is worse than no key: the anchor silently returns nothing and
+every pick quietly drops a tier. That button exists so you can tell the difference.
+
 Knobs (env vars):
 
     FOOTBALL_DATA_KEY=...        # free token from football-data.org (optional but recommended)
@@ -164,7 +203,8 @@ different models. Two passes of the same model agreeing with itself is not a cro
 
 ### Local (your PC):
 pip install -r requirements.txt --only-binary :all:
-streamlit run app.py     # add GROQ_API_KEY (and optionally GOOGLE_API_KEY) to .streamlit/secrets.toml
+cp .streamlit/secrets.example.toml .streamlit/secrets.toml   # then fill in your keys
+streamlit run app.py
 
 ### Turning off the failing Vercel checks
 
@@ -209,9 +249,9 @@ the app. Fixing a deployment that already shows this error:
 ### Cloud (Streamlit Cloud / Render):
 1. Push to GitHub
 2. Add secrets in dashboard:
-   GROQ_API_KEY = "gsk_..."      # required for cloud LLM recall
-   GOOGLE_API_KEY = "AIza..."    # optional: Gemini fallback when Groq is down/exhausted
-   FOOTBALL_DATA_KEY = "..."     # optional: the open-data anchor
+   FOOTBALL_DATA_KEY = "..."     # the open-data anchor (recommended: free, 10 req/min)
+   GROQ_API_KEY = "gsk_..."      # one LLM family
+   GOOGLE_API_KEY = "AIza..."    # a DIFFERENT LLM family (this is what cross-checking needs)
 3. Deploy — the app uses Groq + Gemini for recall, with the open-data
    providers as the anchor. **No football-website API key is needed or read anywhere.**
 

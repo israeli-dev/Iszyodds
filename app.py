@@ -79,6 +79,18 @@ with st.sidebar:
             st.success(f"{_pinfo['name']}: ready - {_pinfo['good_for']}")
         else:
             st.info(f"{_pinfo['name']}: not configured (optional, {_pinfo['env']})")
+    # "Configured" is not "working": a mistyped token and a rate-limited one look the same
+    # in the list above. This button makes ONE real request so setting up a key is verifiable
+    # instead of hopeful. Cached messages are bypassed on purpose.
+    if st.button("🔌 Test the open-data keys", width='stretch',
+                 help="Makes one small request per provider and reports the literal answer."):
+        try:
+            from sources import test_provider
+            for _pid in _providers:
+                ok, _msg = test_provider(_pid)
+                (st.success if ok else st.warning)(_msg)
+        except Exception as _e:
+            st.error(f"Key test failed to run: {_e}")
     if groq_key:
         st.success(f"Groq LLM: connected ({groq_key[:6]}...)")
     else:

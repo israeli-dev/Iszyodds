@@ -118,6 +118,52 @@ def providers_status():
     }
 
 
+def test_provider(provider):
+    """Actually CALL a provider and report whether the key works.
+
+    "Configured" is not the same as "working": a token can be mistyped, not yet active,
+    or have hit its daily limit, and every one of those looks identical in the sidebar
+    until something silently degrades to weaker labels. This makes one tiny request and
+    returns a plain sentence the UI can show, so setting up a key is verifiable rather
+    than hopeful.
+
+    Deliberately bypasses the cache - a cached "not configured" must not survive fixing
+    the key.
+    """
+    if provider == "football-data":
+        key = _secrets().get("football_data")
+        if not key:
+            return False, ("No FOOTBALL_DATA_KEY found. Put it in .streamlit/secrets.toml "
+                           "or set the environment variable, then press the test again.")
+        try:
+            r = requests.get(f"{FOOTBALL_DATA_BASE}/competitions",
+                             headers={"X-Auth-Token": key}, timeout=API_TIMEOUT)
+        except Exception as e:
+            return False, f"Could not reach football-data.org: {e}"
+        if r.status_code == 200:
+            n = len((r.json() or {}).get("competitions") or [])
+            return True, f"football-data.org key works ({n} competitions visible)."
+        if r.status_code in (401, 403):
+            return False, (f"football-data.org rejected the key (HTTP {r.status_code}). "
+                           "Copy the token again from football-data.org/client/admin - "
+                           "no spaces, no quotes inside the value.")
+        if r.status_code == 429:
+            return False, "Rate limited (HTTP 429): the free tier allows 10 requests/minute."
+        return False, f"football-data.org answered HTTP {r.status_code}."
+
+    if provider == "thesportsdb":
+        try:
+            r = requests.get(f"{THESPORTSDB_BASE}/3/all_leagues.php", timeout=API_TIMEOUT)
+        except Exception as e:
+            return False, f"Could not reach TheSportsDB: {e}"
+        if r.status_code == 200:
+            n = len((r.json() or {}).get("leagues") or [])
+            return True, f"TheSportsDB answers with the public key ({n} leagues visible)."
+        return False, f"TheSportsDB answered HTTP {r.status_code}."
+
+    return False, f"Unknown provider {provider!r}"
+
+
 # ---------- small helpers ----------
 
 def _cached(key, producer):
