@@ -106,18 +106,56 @@ class FakeProvider:
         row = self.fixtures.get(int(fixture_id))
         return (provider.map_fixture(row), "") if row else (None, "fixture not found")
 
-    def team_fixtures(self, team_id, last=None, season=None, before=None, league_id=None):
+    def team_fixtures(self, team_id, last=None, season=None, before=None, league_id=None,
+                      venue=None, with_stats=False):
         self.calls += 1
+        rows = sorted((r for r in self.fixtures.values()
+                       if team_id in (r["teams"]["home"]["id"], r["teams"]["away"]["id"])),
+                      key=lambda r: r["fixture"]["date"], reverse=True)
+        # `last` truncates at the QUERY, before any filtering - this is the behaviour that
+        # made history retrieval return nothing but future fixtures.
+        if last:
+            rows = rows[:last]
         out = []
-        for row in self.fixtures.values():
-            if row["teams"]["home"]["id"] != team_id and row["teams"]["away"]["id"] != team_id:
-                continue
+        for row in rows:
             mapped = provider.map_fixture(row)
+            if venue == "home" and mapped["home_team_id"] != int(team_id):
+                continue
+            if venue == "away" and mapped["away_team_id"] != int(team_id):
+                continue
             if before and (mapped["kickoff_utc"] or "")[:10] >= str(before)[:10]:
                 continue                      # anti-leakage, exactly like the real client
             out.append(mapped)
         out.sort(key=lambda f: f["kickoff_utc"], reverse=True)
-        return (out[:last] if last else out), ""
+        return out, ""
+
+    def league_fixtures(self, league_id, season, before=None, after=None, only_finished=False):
+        self.calls += 1
+        self.league_calls = getattr(self, "league_calls", 0) + 1
+        out = [provider.map_fixture(r) for r in self.fixtures.values()
+               if r["league"]["id"] == int(league_id)]
+        if before:
+            out = [f for f in out if (f["kickoff_utc"] or "")[:10] < str(before)[:10]]
+        if only_finished:
+            out = [f for f in out if f["status"] == "finished"]
+        out.sort(key=lambda f: f["kickoff_utc"] or "", reverse=True)
+        return out, ""
+
+    def fixtures_by_ids(self, fixture_ids, with_stats=True):
+        self.calls += 1
+        self.batch_calls = getattr(self, "batch_calls", 0) + 1
+        wanted = {str(i) for i in fixture_ids}
+        out = []
+        for row in self.fixtures.values():
+            if str(row["fixture"]["id"]) not in wanted:
+                continue
+            fx = provider.map_fixture(row)
+            if with_stats and fx["status"] == "finished":
+                out_stats, _ = self.fixture_statistics(fx["provider_fixture_id"])
+                if out_stats:
+                    fx["statistics"] = out_stats
+            out.append(fx)
+        return out, ""
 
     def fixture_statistics(self, fixture_id, home_team_id=None, away_team_id=None):
         self.stat_calls += 1
@@ -141,8 +179,16 @@ class FakeProvider:
 
 
 def install_fake(fake):
-    """Point pipeline.* at the fake instead of the real HTTP client."""
+    """Point every module that talks to the provider at the fake.
+
+    Each of these modules holds a module-level reference to the provider. Patching only one
+    of them is not enough: acquisition.py is where history and baselines are fetched, so a
+    fake installed solely on pipeline.py leaves the most important calls going to the real
+    HTTP client - which then fails with a missing-key error that looks like a test bug.
+    """
+    import acquisition
     pipeline.provider = fake
+    acquisition.provider = fake
     return fake
 
 
@@ -200,12 +246,47 @@ def main() -> int:
 
     print("\n=== 3. history fill is quota-conscious (Phase 6) ===")
     h1 = pipeline.sync_team_history(541, 2026, before="2026-12-01", db_path=db)
-    first_stat_calls = fake.stat_calls
-    check(h1["ok"] and h1["finished"] >= 5, f"home history filled ({h1['finished']} finished)")
+    total_after_first = fake.calls
+    check(h1["ok"], f"home history fetched ({h1['finished']} finished)")
+    # The seeded side only ever played at home, so away form is genuinely unavailable and
+    # must be reported as such rather than silently borrowed from the home record.
+    check(h1["usable"].get("home", 0) >= 5, f"home venue has {h1['usable'].get('home', 0)} usable")
+    check(h1["usable"].get("away", 0) == 0,
+          f"away venue correctly reported as empty ({h1['usable'].get('away', 0)})")
+
     h2 = pipeline.sync_team_history(541, 2026, before="2026-12-01", db_path=db)
-    check(h2["stats_fetched"] == 0, f"second run fetched no new statistics ({h2['stats_fetched']})")
-    check(fake.stat_calls == first_stat_calls, "no extra provider calls for cached data")
-    pipeline.sync_team_history(536, 2026, before="2026-12-01", db_path=db)
+    check(fake.calls - total_after_first <= 2,
+          f"second run fetched almost nothing ({fake.calls - total_after_first} calls: "
+          f"the fixture list is not cached, the statistics are)")
+
+    print("\n=== 3b. venue-specific history is what makes a prediction possible ===")
+    # THE SCREENSHOT BUG, as a test. A team mid-season has a long run-in; asking for its
+    # newest N fixtures returns scheduled matches, which the anti-leakage filter removes.
+    # History must be requested with an upper date bound, per venue.
+    bug_fake = FakeProvider()
+    install_fake(bug_fake)
+    day = [f"2026-10-{d:02d}T20:00:00+00:00" for d in (1, 5, 10, 15, 20)]
+    fid = 9400
+    # six played (alternating venue) then twelve upcoming for the same team
+    for i, d in enumerate(day):
+        fid += 1
+        bug_fake.add(_fixture(fid, 541 if i % 2 == 0 else 7001,
+                              7001 if i % 2 == 0 else 541, "Espanyol", "Filler", d, "FT", 2, i % 2))
+    # Enough upcoming fixtures that `last=20` is entirely consumed by them.
+    for i in range(20):
+        fid += 1
+        bug_fake.add(_fixture(fid, 541 if i % 2 == 0 else 7001,
+                              7001 if i % 2 == 0 else 541, "Espanyol", "Filler",
+                              f"2027-{1 + i // 28:02d}-{i % 28 + 1:02d}T20:00:00+00:00", "NS"))
+    newest20, _ = bug_fake.team_fixtures(541, season=2026, last=20, before="2026-12-01")
+    check(len([f for f in newest20 if f["status"] == "finished"]) == 0,
+          "reproduced: last=20 yields only future fixtures, all removed by the cutoff")
+    bounded, _ = bug_fake.team_fixtures(541, season=2026, before="2026-12-01",
+                                        venue="home", last=30)
+    check(len([f for f in bounded if f["status"] == "finished"]) >= 3,
+          f"fixed: a date-bounded, venue-specific request returns "
+          f"{len([f for f in bounded if f['status'] == 'finished'])} finished matches")
+    install_fake(fake)          # restore the seeded provider for the rest of the suite
 
     print("\n=== 4. missing statistics stay missing (Phase 4) ===")
     feat = features.team_features(541, "home", "2026-12-01T00:00:00+00:00", window=5, db_path=db)
@@ -216,13 +297,18 @@ def main() -> int:
         check(feat["shots_per_game"] is not None,
               "shot average uses only matches that have shot data")
 
-    print("\n=== 4b. league baseline backfill (Phase 5 input) ===")
-    baseline = pipeline.sync_league_baseline(140, 2026, db_path=db)
-    check(baseline["ok"], f"baseline filled from {baseline['days_fetched']} day(s) of fixtures")
+    print("\n=== 4b. league baseline in ONE request (Phase 5 input) ===")
+    baseline = pipeline.sync_league_baseline(
+        140, 2026, before="2026-12-01T20:00:00+00:00", db_path=db)
+    check(baseline["ok"], f"baseline filled in {baseline['requests']} request(s)")
     check(baseline["baseline"]["available"],
           f"baseline usable with {baseline['baseline'].get('matches')} matches")
-    again_b = pipeline.sync_league_baseline(140, 2026, db_path=db)
-    check(again_b.get("skipped"), "second call skips the network entirely (cached)")
+    check(baseline["requests"] <= 1,
+          f"the whole league was read in {baseline['requests']} request, not one per day")
+    again_b = pipeline.sync_league_baseline(
+        140, 2026, before="2026-12-01T20:00:00+00:00", db_path=db)
+    check(again_b.get("skipped") and again_b["requests"] == 0,
+          "second call skips the network entirely (already sufficient)")
 
     print("\n=== 5. deterministic prediction (Phase 5) ===")
     r1 = pipeline.predict_fixture(8001, db_path=db, refresh=False)

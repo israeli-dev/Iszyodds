@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta, timezone
 
+import acquisition
 import canonical
 import explain
 import features
@@ -79,92 +80,87 @@ def sync_day(date_str, league_ids=None, db_path=None):
 
 
 def sync_team_history(team_id, season, before=None, db_path=None, depth=HISTORY_DEPTH):
-    """Fill a team's recent finished matches, with statistics, into the store.
+    """Fill a team's recent finished matches, per venue, into the store.
 
-    Statistics are fetched ONLY for finished matches, and only for matches that are not
-    already stored - a backtest that re-runs must not re-spend the daily quota on the same
-    data. That single condition is the difference between a 100-request day and a 5-request
-    day, which on a free plan is the difference between working and not working.
+    Two corrections live here, and both were the difference between "works" and "refuses
+    every match":
+
+    1. NO `last=` COUNT FOR HISTORY.  `last=20` means the newest twenty fixtures in the
+       season, and mid-season those are scheduled - so the anti-leakage filter removed every
+       one and the team appeared to have no history. The request is bounded by `to=<kickoff>`
+       instead. See provider.team_fixtures for the full explanation.
+
+    2. VENUE-SPECIFIC.  The model compares home form with away form, so each venue is
+       fetched separately. A flat list often yielded two home matches out of five, below the
+       three-match minimum, and the match was refused for a reason nobody could see.
+
+    Statistics are collected per finished match and cached by fixture id, so re-running a
+    day card spends nothing on data already held.
     """
-    fixtures, reason = provider.team_fixtures(team_id, season=season, last=depth, before=before)
-    if fixtures is None:
-        return {"ok": False, "reason": reason, "stats_fetched": 0}
+    report = acquisition.build_team_history(
+        team_id, season, before, db_path=db_path)
 
-    finished = [f for f in fixtures if f.get("status") == "finished"]
-    counts = canonical.store_fixtures(fixtures, kind=f"team:{team_id}", db_path=db_path)
-
+    # The planner returns per-venue counts; fill in statistics for finished matches that do
+    # not have them yet. Only those: an old match without published statistics will never
+    # grow them, so an "empty" attempt is remembered and never retried.
     stats_fetched = stats_skipped = stats_gaps = 0
-    for fx in finished:
-        fid = fx.get("provider_fixture_id")
-        if not fid:
+    for venue in ("home", "away"):
+        if not (report.get("venues", {}).get(venue) or {}).get("ok"):
             continue
-        if canonical.stats_for(fid, db_path=db_path):
-            stats_skipped += 1        # already have it: do not spend a request again
-            continue
-        # Already tried and the provider had nothing? Do not ask again. An old match
-        # without published statistics will never grow them, and re-asking every sync
-        # burns the daily quota on a guaranteed failure.
-        if canonical.stats_attempted(fid, db_path=db_path) == "empty":
-            stats_gaps += 1
-            continue
-        # Pass the canonical fixture's own team ids so the provider's rows can be matched
-        # by identity instead of by position. Positional matching silently assigned every
-        # row to the home side, which is exactly the kind of failure that produces a
-        # complete-looking record with half of it missing.
-        stats, why = provider.fixture_statistics(
-            fid, home_team_id=fx.get("home_team_id"), away_team_id=fx.get("away_team_id"))
-        if stats:
-            canonical.store_statistics(fid, stats, db_path=db_path)
-            canonical.mark_stats_attempt(fid, "stored", db_path=db_path)
-            stats_fetched += 1
-        else:
-            canonical.mark_stats_attempt(fid, "empty", db_path=db_path)
-            stats_gaps += 1
+        rows = canonical.team_recent(team_id, before, limit=depth, venue=venue,
+                                     db_path=db_path)
+        for fx in rows:
+            fid = fx.get("provider_fixture_id")
+            if not fid:
+                continue
+            if canonical.stats_for(fid, db_path=db_path):
+                stats_skipped += 1
+                continue
+            if canonical.stats_attempted(fid, db_path=db_path) == "empty":
+                stats_gaps += 1
+                continue
+            stats, _why = provider.fixture_statistics(
+                fid, home_team_id=fx.get("home_team_id"),
+                away_team_id=fx.get("away_team_id"))
+            if stats:
+                canonical.store_statistics(fid, stats, db_path=db_path)
+                canonical.mark_stats_attempt(fid, "stored", db_path=db_path)
+                stats_fetched += 1
+            else:
+                canonical.mark_stats_attempt(fid, "empty", db_path=db_path)
+                stats_gaps += 1
 
     return {
-        "ok": True,
-        "fixtures": len(fixtures),
-        "finished": len(finished),
-        "counts": counts,
+        "ok": report.get("ok", False),
+        "requests": report.get("requests", 0),
+        "venues": report.get("venues", {}),
+        "finished": sum(v.get("finished", 0) for v in report.get("venues", {}).values()),
+        "usable": {k: v.get("usable", 0) for k, v in report.get("venues", {}).items()},
         "stats_fetched": stats_fetched,
         "stats_cached": stats_skipped,
         "stats_unavailable": stats_gaps,
         "quota": provider.quota_status(),
-        "reason": "",
+        "reason": report.get("reason", ""),
     }
 
 
-def sync_league_baseline(league_id, season, days_back=21, db_path=None):
-    """Fill enough finished matches in a competition for a usable scoring baseline.
+def sync_league_baseline(league_id, season, before=None, db_path=None):
+    """Fill a competition's scoring baseline.
 
-    The Poisson model needs to know what a normal scoreline looks like in THIS league, and
-    it refuses to guess (see features.league_baseline: it wants 20+ matches). On a fresh
-    deployment nothing has been fetched, so this walks back through recent days and stores
-    what it finds. It stops as soon as the baseline is satisfied, because every extra day
-    is a request against the daily quota.
+    One request, not twenty-one. `league_fixtures()` returns the whole competition at once;
+    the previous version walked back a day at a time and frequently gave up before reaching
+    the 20-match threshold - which then made every Poisson prediction refuse with
+    "league baseline unavailable", a second independent reason for the same empty screen.
     """
-    baseline = features.league_baseline(league_id, season, db_path=db_path)
-    if baseline.get("available"):
-        return {"ok": True, "skipped": True, "baseline": baseline, "days_fetched": 0}
-
-    fetched = 0
-    for offset in range(1, days_back + 1):
-        day = (_now() - timedelta(days=offset)).date().isoformat()
-        fixtures, reason = provider.fixtures_by_date(day, league_ids=[league_id])
-        if fixtures is None:
-            return {"ok": False, "reason": reason, "baseline": baseline, "days_fetched": fetched}
-        finished = [f for f in fixtures if f.get("status") == "finished"]
-        if finished:
-            canonical.store_fixtures(finished, kind=f"baseline:{league_id}:{day}", db_path=db_path)
-            fetched += 1
-        baseline = features.league_baseline(league_id, season, db_path=db_path)
-        if baseline.get("available"):
-            break
-
-    return {"ok": baseline.get("available", False),
-            "reason": "" if baseline.get("available") else
-                      (baseline.get("reason") or "not enough finished matches found"),
-            "baseline": baseline, "days_fetched": fetched}
+    report = acquisition.build_league_baseline(
+        league_id, season, before or _now().isoformat(), db_path=db_path)
+    return {
+        "ok": report.get("ok", False),
+        "skipped": report.get("skipped", False),
+        "requests": report.get("requests", 0),
+        "baseline": report.get("baseline", {}),
+        "reason": report.get("reason", ""),
+    }
 
 
 def refresh_fixture(fixture_id, db_path=None):
@@ -278,29 +274,19 @@ def predict_day(date_str, window=features.DEFAULT_WINDOW, limit=12, db_path=None
     }
 
 
-def ensure_history(fixture, window=features.DEFAULT_WINDOW, db_path=None):
-    """Make sure both teams have enough stored history before a prediction attempt.
+def ensure_history(fixture, window=features.DEFAULT_WINDOW, db_path=None, budget=None):
+    """Make sure a fixture's inputs exist: both teams' history and the league baseline.
 
-    Called by anything that predicts a match it has not seen before. Fetches only what is
-    missing, which keeps the quota cost of a cold day to one history pull per team.
+    Delegates the planning to acquisition.py, which costs one request per venue plus one for
+    the league - about five per fixture, against forty for the old day-at-a-time approach.
+
+    Idempotent: anything already sufficient is skipped before a request is made, so a second
+    run of the same day card costs almost nothing.
     """
-    season = fixture.get("season")
-    before = fixture.get("kickoff_utc")
-    report = {}
+    report = acquisition.prepare_fixture(fixture, window=window, db_path=db_path,
+                                         budget=budget)
+    # Keep the old shape for callers that read report["home"] / report["away"].
     for side in ("home", "away"):
-        team_id = fixture.get(f"{side}_team_id")
-        if not team_id:
-            continue
-        recent = canonical.team_recent(team_id, before, limit=window, db_path=db_path)
-        if len(recent) >= window:
-            report[side] = {"skipped": True, "have": len(recent)}
-            continue
-        report[side] = sync_team_history(team_id, season, before=before, db_path=db_path)
-
-    # The baseline is a third input and is just as easy to forget. Without it the model
-    # has nothing to measure strengths against, so it must be ensured here rather than
-    # discovered as "unavailable" at prediction time.
-    if fixture.get("league_id") and season:
-        report["league_baseline"] = sync_league_baseline(
-            fixture["league_id"], season, db_path=db_path)
+        report[side] = report["teams"].get(side, {})
+    report["league_baseline"] = report.get("baseline") or {}
     return report

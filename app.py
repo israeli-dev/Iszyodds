@@ -562,22 +562,45 @@ with tab_day:
                 if not upcoming:
                     st.info(f"No upcoming fixtures stored for {day.isoformat()}. "
                             f"{len(fixtures)} record(s) exist, none still to be played.")
+                # A day card costs real quota, so the spend is shown rather than discovered
+                # later as an unexplained HTTP 429. The acquisition layer reports exactly how
+                # many requests it made; nothing here estimates.
                 progress = st.progress(0.0, text="Preparing history...")
+                requests_spent = 0
+                ready_count = 0
                 for i, fx in enumerate(upcoming):
                     progress.progress((i + 1) / max(len(upcoming), 1),
                                       text=f"Preparing {fx['home_team']} vs {fx['away_team']} "
                                            f"({i + 1}/{len(upcoming)})")
-                    pipeline.ensure_history(fx, window=window)
+                    prep = pipeline.ensure_history(fx, window=window)
+                    requests_spent += prep.get("requests", 0)
+                    ready_count += 1 if prep.get("ready") else 0
                     results.append(pipeline.predict_fixture(
                         fx["provider_fixture_id"], window=window, refresh=False,
                         with_explanation=False))
                 progress.empty()
                 st.session_state["card"] = results
+                st.session_state["card_spend"] = {
+                    "fixtures": len(upcoming),
+                    "requests": requests_spent,
+                    "ready": ready_count,
+                }
 
     card = st.session_state.get("card")
     if card is not None:
         predicted = sum(1 for r in card if r.get("ok"))
-        st.caption(f"{predicted} of {len(card)} fixture(s) predicted · model {predictor.MODEL_VERSION}")
+        spend = st.session_state.get("card_spend") or {}
+        line = f"{predicted} of {len(card)} fixture(s) predicted · model {predictor.MODEL_VERSION}"
+        if spend:
+            line += (f" · {spend.get('requests', 0)} API request(s) for "
+                     f"{spend.get('fixtures', 0)} fixture(s)")
+        st.caption(line)
+        if spend and spend.get("ready", 0) < spend.get("fixtures", 0):
+            # Say why a card is short rather than leaving the user to guess. The usual cause
+            # is a league with too few finished matches stored for a scoring baseline.
+            st.info(f"{spend['fixtures'] - spend['ready']} fixture(s) still lack complete "
+                    f"evidence after preparation. Building the card again on the same date "
+                    f"is nearly free: statistics already stored are never re-requested.")
 
         if not card:
             st.info("Nothing to show yet.")

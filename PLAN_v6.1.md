@@ -1,0 +1,223 @@
+# v6.1 Audit and Migration Plan
+
+**Directive:** Evidence-Driven Data Pipeline, Adaptive Statistical Prediction, AI-Assisted
+Recovery and Model Intelligence
+**Branch:** `arena/a735f992-iszyodds` from `30db009`
+
+---
+
+## Part 1 — Why the screenshot happened (root-cause audit)
+
+The Day Card shows fourteen fixtures, **every one refused**, with the same message:
+`home team has no qualifying matches; away team has no qualifying matches`. The sidebar
+shows only **3 requests used** and 97 remaining. A shortage of quota or coverage cannot
+explain that. It is a lookup bug, and it is the single highest-priority fix.
+
+### Defect A1 — `last=` returns the *wrong* matches (critical)
+
+`pipeline.sync_team_history()` calls `provider.team_fixtures(team_id, last=20, before=kickoff)`.
+
+API-Football's `last` parameter means **the newest N fixtures in the season**, not "the most
+recent N played". In November, for a team with a full run-in ahead, the newest 20 fixtures
+are all scheduled. The client then applies its own anti-leakage filter
+(`kickoff_utc < before`), which removes every one of them.
+
+Measured with a faithful fake provider (16 played, 22 upcoming):
+
+| Request | Rows returned | Finished | Home matches |
+|---|---|---|---|
+| `last=20, before=…` (current) | 0 | 0 | **0** → refused |
+| `to=…` without `last` (fix) | 16 | 16 | **8** → predicts |
+
+The anti-leakage filter was correct and did its job. It was handed a list of future
+fixtures and correctly emptied it. The bug is that the *request* asked for the wrong set.
+
+### Defect A2 — the league baseline is never obtainable (high)
+
+`features.league_baseline()` requires **20** finished matches in the same league *and*
+season. `sync_league_baseline()` walks back day by day calling
+`fixtures_by_date(day, league_ids=[...])`, which returns **every** match on that date across
+all competitions and then filters — an expensive way to collect one league's history, and it
+abandons after 21 days with whatever it accumulated. For a league whose matches are spread
+across dates this reliably fails.
+
+The correct call is `GET /fixtures?league={id}&season={year}&to={date}`, which returns the
+whole league's finished matches in **one** request.
+
+### Defect A3 — history is not venue-balanced (medium)
+
+The Poisson model compares home form against away form. A request that returns a flat list
+of recent matches hands `features.team_features()` roughly half home and half away, so a
+window of 5 often yields 2 home matches — below the 3-match minimum. Venue-specific windows
+must be filled explicitly.
+
+### Defect A4 — all-or-nothing prediction (high, strategic)
+
+`predictor.predict()` requires both sides *and* the league baseline before returning
+*anything*. So a missing corners dataset, or one side's thin history, suppresses the 1X2
+prediction entirely. This is the "difficult to get complete data that leads to a prediction"
+problem. The directive's Phase 8 and Phase 11 address it: markets must be evaluated
+independently, and a market with sufficient evidence should proceed while an unrelated
+market abstains.
+
+### Defect A5 — no evidence accounting (strategic)
+
+Observations are stored without provenance. There is no way to answer "which provider said
+this, when, and was it validated?" — Phase 4 requires it, and Phase 12's reproducibility
+requires it too.
+
+---
+
+## Part 2 — What is already sound (do not rebuild)
+
+| Capability | Status | Note |
+|---|---|---|
+| Provider client, error/quota handling | Keep | Verified against the v3 docs, incl. `/status` shape and per-minute limits |
+| Canonical fixture identity + UNIQUE key | Keep | Provider id is permanent per the docs |
+| Conflict flagging, reschedule history | Keep | Correct behaviour, tested |
+| Missing-stays-NULL feature contract | **Keep and extend** | This is the foundation of Phase 6 |
+| Poisson engine + shrinkage | Keep | Shrinkage validated by backtest (91% → 51%) |
+| Anti-leakage SQL cutoff | Keep | Correct; enforced at the query, not by convention |
+| Explanation validator | Keep | Only LLM surface; already rejects invented numbers |
+| Backtest metrics | Keep, extend | Add per-market and per-league breakdowns |
+
+The directive says not to delete working logic without demonstrating the replacement is
+better. Nothing above is being replaced; it is being extended.
+
+---
+
+## Part 3 — Target architecture (adapted to this repository)
+
+The suggested tree is a full application skeleton. This repository is a single Streamlit
+app with nine modules, and the directive explicitly says not to force a rewrite to match
+directory names. The mapping is therefore by *responsibility*, not by path:
+
+| Directive module | Lives in (v6.1) | Change |
+|---|---|---|
+| `data/providers/` | `provider_apifootball.py` | Extend: pagination, league-wide, venue-aware |
+| `data/ingestion/` | **`acquisition.py`** (new) | Plan history/baseline retrieval, quota-aware |
+| `data/normalization/` | `provider_apifootball.map_fixture` | Keep |
+| `data/validation/` | `validation.py` | Extend: evidence states, reconciliation |
+| `data/recovery/` | **`recovery.py`** (new) | Phase 5 bounded retrieval planner |
+| `features/` | `features.py` | Extend: eligibility, sample quality |
+| `features/feature_eligibility.py` | **`eligibility.py`** (new) | Phase 7 fairness engine |
+| `prediction/market_registry` | **`markets.py`** (new) | Phase 8 |
+| `prediction/poisson.py` | `predictor.py` | Keep |
+| `prediction/dixon_coles.py`, `elo.py`, `baseline.py` | **`models.py`** (new) | Phase 9 |
+| `prediction/abstention.py` | **`readiness.py`** (new) | Phase 11 |
+| `prediction/uncertainty.py` | `readiness.py` | Phase 10 outputs |
+| `evaluation/` | `backtest.py` | Extend: per-market, model comparison |
+| `storage/snapshots.py` | **`snapshots.py`** (new) | Phase 12 |
+| `interface/` | `app.py` | Extend, keep visual identity |
+
+New modules are added only where the responsibility has no home today. Existing modules
+keep their names so the 800-line `app.py` and the three test suites continue to run.
+
+---
+
+## Part 4 — Execution order
+
+Each stage ships with tests and is complete on its own. Nothing is left half-wired.
+
+| Stage | Work | Why this order |
+|---|---|---|
+| **S1** ✅ | Acquisition repair: `to=`-bounded history, league-wide baseline, batched statistics, session memo | **Done.** See "Stage 1 result" below. |
+| **S2** | Evidence layer + reconciliation (Phase 4) | Provenance must exist before eligibility can reason about it |
+| **S3** | Eligibility / team fairness (Phase 7) | Symmetrical missing-data policy, sample-size fairness |
+| **S4** | Market registry + readiness/abstention (Phases 8, 11) | The strategic fix for "one missing dataset kills everything" |
+| **S5** | Model families: Dixon-Coles, Elo, baseline, validated ensemble (Phase 9) | Needs the eligibility layer to define valid feature subsets |
+| **S6** | Calibration, uncertainty, disagreement (Phase 10) | Needs out-of-sample predictions from S5 |
+| **S7** | Snapshots + reproducibility (Phase 12) | Needs stable model outputs |
+| **S8** | Backtest extension: per-market, champion/challenger (Phase 13) | Measures everything built above |
+| **S9** | UI: readiness, per-market display, evidence panels (Phase 16) | Last, so it displays settled semantics |
+
+---
+
+## Part 5 — Acceptance gates
+
+A stage is not complete until its gate passes:
+
+1. **S1 gate** — the screenshot scenario predicts. A fixture whose teams have a full season
+   of history must produce a prediction with the league baseline present, using a bounded
+   number of requests.
+2. **S2 gate** — every stored observation can state its provider, endpoint, timestamps and
+   validation status; conflicting values from two providers are preserved, not averaged.
+3. **S3 gate** — removing one team's feature removes it for both; a better-documented team
+   never receives an advantage; 3 matches are never treated as equivalent to 15.
+4. **S4 gate** — a missing corners dataset suppresses only the corners market; 1X2 proceeds.
+   Every market reports one of the four readiness states.
+5. **S5 gate** — each model is independently reproducible from a frozen feature snapshot;
+   the ensemble is only used where out-of-sample testing beats the best single model.
+6. **S6 gate** — probabilities, data quality, uncertainty and disagreement are reported
+   separately and are never conflated.
+7. **S7 gate** — re-running a stored snapshot reproduces identical numbers.
+8. **S8 gate** — no future-data leakage in any walk-forward evaluation.
+
+---
+
+## Part 6 — Explicit non-goals for this pass
+
+Stated so the scope cannot quietly expand:
+
+- No full directory restructure. Modules are added where a responsibility has no home.
+- No new data provider until its capabilities are verified. A provider added on reputation
+  alone is a source of silent error.
+- No LLM in any numerical path. Gemini may plan retrieval and explain results only, and the
+  system must remain fully functional with no key configured.
+- No ROI claims. Historical odds are not in the store, and inventing them would repeat the
+  failure this project already corrected once.
+
+---
+
+## Stage 1 result
+
+The screenshot is explained and fixed. Measured on a simulated 20-team league, 12 matchdays
+played, one round to come — the same shape as a real late-November card:
+
+| | Before | After |
+|---|---|---|
+| Fixtures predicted | **0 of 10** | **10 of 10** |
+| Reason shown | "home team has no qualifying matches" ×10 | — |
+| Data completeness | — | 100% on every fixture |
+| Requests, cold | 40 (and still refused) | **36** |
+| Requests, warm | 40 | **8** |
+
+### What was wrong
+
+`sync_team_history` asked for `last=20`. On API-Football that means *the newest twenty
+fixtures in the season*, which mid-season are all scheduled. The client's anti-leakage
+filter then correctly removed every one, and the team appeared to have no history at all.
+Two further problems compounded it: the league baseline walked back one day per request and
+usually never reached its 20-match threshold, and statistics were fetched one match at a
+time.
+
+### What changed
+
+- **History is requested by date, not by count.** `team_fixtures(..., before=kickoff)`
+  issues `to=<kickoff>`, which returns what was actually played.
+- **League baseline is one request.** `league_fixtures(league, season, to=date)` returns the
+  whole competition; the day-at-a-time walk is gone.
+- **Statistics are batched.** The docs state `fixtures?ids=` (max 20) includes statistics
+  inline. Sixteen per-match requests became one or two.
+- **Venue split happens locally.** The model wants home form and away form separately; both
+  come from one response, so the split costs nothing.
+- **Session memo.** A team appearing twice on a card is fetched once.
+- **The skip check requires statistics, not just fixtures.** Five stored matches with no
+  statistics would have produced a confidently poor prediction instead of a refusal — the
+  more dangerous failure of the two.
+
+### Regression tests added
+
+- `3b` reproduces the exact bug (`last=20` yields only future fixtures) and proves the
+  bounded, venue-specific request fixes it.
+- `4b` asserts the league baseline costs one request and is skipped entirely on a second call.
+- The shared test fake now mirrors the real `last` truncation, which is why it now catches
+  this class of bug instead of hiding it.
+
+### A design flaw found while testing
+
+`acquisition.py` bound the provider with `import provider_apifootball as provider`, a
+module-level alias captured once at import. Tests substitute a fake by patching
+`provider_apifootball`, so the fake was silently ignored and calls fell through to the real
+HTTP client. Both modules now resolve the provider through the module object, and
+`install_fake()` patches every consumer rather than only `pipeline`.
