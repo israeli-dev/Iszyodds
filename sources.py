@@ -15,7 +15,8 @@ Two kinds of source replace it, and the design is built around one rule:
    They are reliable for FIXTURES and RESULTS (who played whom, what the score was).
    They are weak on per-match detail (shots, possession, xG), so they anchor results.
 
-2. LLM RECALL (data_fetcher) - the models (Groq / Gemini / Ollama) recall match detail.
+2. LLM RECALL (data_fetcher) - the hosted models (Groq and Google Gemini, queried as two
+   separate sources) recall match detail.
    Different model families answering the same question independently is a real
    cross-check: agreement is evidence, disagreement means "do not use this number".
 

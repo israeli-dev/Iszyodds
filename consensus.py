@@ -8,10 +8,12 @@ One model's memory is not evidence. Two models from different families answering
 question independently is *some* evidence; agreeing with a real open-data result is
 better. So this module asks more than one source and keeps only what survives:
 
-    source A: Gemini   (different family)
-    source B: Groq     (different family)
-    source C: Ollama   (local, optional)
+    source A: Groq             (one model family)
+    source B: Google Gemini    (a DIFFERENT family - that is what makes agreement useful)
     anchor  : football-data.org / TheSportsDB results (sources.py)
+
+The two model families are queried independently, never as one failover chain: if Groq
+answers and Gemini is merely skipped, there is only one voice and nothing to compare.
 
 TRUST LEVELS (strongest first)
 -----------------------------
@@ -186,7 +188,7 @@ def merge_sources(per_source: dict[str, list[dict]], anchor_goals: dict[str, int
                   anchor_venue: str | None = None):
     """Merge each source's recalled games into one audited list.
 
-    `per_source` maps a source label ("gemini", "groq", "ollama") to the games it returned.
+    `per_source` maps a source label ("groq", "gemini") to the games it returned.
     Different families count as independent; the same family twice does not (the caller is
     responsible for passing distinct families).
 

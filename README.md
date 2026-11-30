@@ -1,4 +1,4 @@
-# Iszyodds V5.1.0 — LLM-based, multi-source verified predictions
+# Iszyodds V5.2.0 — LLM-based, multi-source verified predictions
 
 Two ideas drive this version:
 
@@ -38,7 +38,7 @@ presented as verified, and that label is what drives the stake size.
 | # | Stage | What it is | How it is labelled |
 | --- | --- | --- | --- |
 | 1 | **Open data** | football-data.org / TheSportsDB: fixtures, kickoffs, final results | *the anchor* |
-| 2 | **Multi-model recall** | independent families (Ollama, Groq, Gemini) answer the same question | — |
+| 2 | **Multi-model recall** | two independent families (Groq and Google Gemini) answer the same question, each queried separately | — |
 | 3 | **Consensus** | agreement is evidence; disagreement is dropped; the anchor outranks consensus | `verified` / `cross-checked` / `single source` |
 | 4 | **nothing** | no trustworthy data available | *"no prediction"* |
 
@@ -164,8 +164,27 @@ different models. Two passes of the same model agreeing with itself is not a cro
 
 ### Local (your PC):
 pip install -r requirements.txt --only-binary :all:
-ollama run llama3.2  # in separate terminal
-streamlit run app.py
+streamlit run app.py     # add GROQ_API_KEY (and optionally GOOGLE_API_KEY) to .streamlit/secrets.toml
+
+### Turning off the failing Vercel checks
+
+PRs on this repo show two red `Vercel – iszyodds` checks. They are **not caused by the code**:
+they come from the Vercel **GitHub App**, which posts a status on every commit and tries to
+build a Streamlit app as if it were a Node project. Because the checks are posted by the app
+(`vercel[bot]`) rather than by a file in this repository, no commit can switch them off.
+
+Remove them once, from the GitHub side:
+
+1. **github.com/settings/installations** → find **Vercel** → *Configure*.
+2. Either **Uninstall** it, or under *Repository access* choose **Only select repositories**
+   and drop `Iszyodds`. Saving is enough — the next PR will not show the checks.
+3. Optional: delete the stale project at **vercel.com** → project → *Settings* → *Delete*.
+
+If "Vercel Preview Comments" still runs, untick it under
+**github.com/settings/applications** → Vercel → *Repository access*.
+
+This app deploys to **Streamlit Cloud**, which is where Streamlit apps actually run; Vercel
+serves static sites and Node/serverless functions and cannot run `streamlit run app.py`.
 
 ### Deployment checks (run these before you redeploy)
 
@@ -187,20 +206,21 @@ the app. Fixing a deployment that already shows this error:
 3. Confirm the deployed branch is `master` and that its head is `e7a0c1f` or later.
 4. `__pycache__/` is git-ignored, so stale bytecode is not the cause — it is stale files.
 
-### Cloud (Vercel / Streamlit Cloud / Render):
+### Cloud (Streamlit Cloud / Render):
 1. Push to GitHub
 2. Add secrets in dashboard:
    GROQ_API_KEY = "gsk_..."      # required for cloud LLM recall
    GOOGLE_API_KEY = "AIza..."    # optional: Gemini fallback when Groq is down/exhausted
    FOOTBALL_DATA_KEY = "..."     # optional: the open-data anchor
-3. Deploy — the app auto-detects no Ollama and uses Groq + Gemini for recall, with the open-data
+3. Deploy — the app uses Groq + Gemini for recall, with the open-data
    providers as the anchor. **No football-website API key is needed or read anywhere.**
 
 ### Safety:
 - Recalled data is never shown as verified unless the open-data anchor confirms it
 - `cross-checked` and `single source` results are badged and keep the capped stake
-- Cloud LLM chain: **Ollama (local) -> Groq (openai/gpt-oss-120b -> openai/gpt-oss-20b) -> Gemini Flash (gemini-3.8-flash -> gemini-3.5-flash-lite)**. Add `GOOGLE_API_KEY` (or `GEMINI_API_KEY`, an AIza... key from Google AI Studio) to secrets so Gemini takes over automatically when Groq fails or exhausts its free tier (HTTP 429). Gemini Flash models are free with daily quotas (429 / RESOURCE_EXHAUSTED when exhausted, resets daily)
-- Groq free tier is exhaustible per model/org (HTTP 429, resets 00:00 UTC). The app falls back to a smaller model on 429 and shows a clear quota message; run Ollama locally for unlimited recall
+- **Two independent sources, not one chain.** Groq (`openai/gpt-oss-120b` -> `openai/gpt-oss-20b`) and Google Gemini (`gemini-3.8-flash` -> `gemini-3.5-flash-lite`) are asked *separately*, because agreement between different families is evidence and a failover chain never yields two opinions. Add `GOOGLE_API_KEY` (or `GEMINI_API_KEY`, an `AIza...` key from Google AI Studio) for the second source. Gemini Flash models are free with daily quotas (429 / RESOURCE_EXHAUSTED when exhausted, resets daily)
+- Each Groq/Gemini free tier is exhaustible per model/org (HTTP 429, resets 00:00 UTC). The app falls back to the smaller model on 429 and shows a clear quota message. With only one key configured the app still works; recalled results are simply labelled `single source` instead of `cross-checked`
+- **No local model.** The Ollama path was removed in v5.2.0: on a hosted deployment `localhost` is the server, not your machine, so the probe could only ever fail - it added a 2-second hang on every page load and a badge that was always red
 - Verified = 2% SURE; no verified data = no prediction, 0% stake — bankroll protected
 
 ### Files:
@@ -211,6 +231,6 @@ the app. Fixing a deployment that already shows this error:
 
 ### 🔐 Key hygiene:
 Never commit keys. Keep them in `.streamlit/secrets.toml` (git-ignored) or in environment
-variables, and set them per-environment (local, Streamlit Cloud, Render, Vercel) in the
+variables, and set them per-environment (local, Streamlit Cloud, Render) in the
 dashboard. If a key is ever exposed, revoke it in the provider dashboard and issue a new one.
 Prefer keys with the narrowest scope and shortest lifetime that still do the job.

@@ -85,18 +85,16 @@ with st.sidebar:
         st.warning("Groq LLM: not configured")
     gemini_key = get_gemini_key()
     if gemini_key:
-        st.success(f"Gemini (Google): connected ({gemini_key[:6]}...) - automatic fallback when Groq fails/exhausts its free tier")
+        st.success(f"Gemini (Google): connected ({gemini_key[:6]}...) - an independent second source for cross-checking")
     else:
-        st.info("Gemini (Google): not configured - add GOOGLE_API_KEY (AIza...) to secrets as an extra fallback")
-    # The next four lines probe the LOCAL Ollama server (port 11434). `requests.get` with a
-    # 2-second timeout is a liveness check: success means the model server is running.
-    # The bare `except:` treats "connection refused" as "not running", which is normal.
-    try:
-        import requests
-        r = requests.get("http://localhost:11434/api/tags", timeout=2)
-        st.success("Ollama (local): running") if r.status_code == 200 else st.warning("Ollama (local): not running")
-    except:
-        st.info("Ollama (local): not running - cloud LLMs used")
+        st.info("Gemini (Google): not configured - add GOOGLE_API_KEY (AIza...) to cross-check Groq's recall")
+    # v5.2.0: the local Ollama path was removed. On a hosted app localhost is the server, not
+    # your machine, so the "local model" could never answer - it only added a 2-second hang on
+    # every page load and a badge that was always red. Two hosted families (Groq + Gemini) do
+    # the same job properly: they are genuinely independent, and they are reachable anywhere.
+    if not groq_key and not gemini_key:
+        st.error("No LLM key configured - the app can still use open data, but nothing can "
+                 "cross-check a recalled result.")
 
     st.divider()
 
@@ -190,9 +188,9 @@ def run_prediction(home, away, games_played, use_llm, fixture=None):
                 st.write(f"Home detail: {hs_detail}")
                 st.write(f"Away: {aw_src}")
                 st.write(f"Away detail: {aw_detail}")
-                st.caption("Common causes: no model key / local Ollama not running, a model quota "
-                           "(HTTP 429), or the open-data anchor contradicting the recall. Sources "
-                           "are configured in VERIFIED_SOURCES; providers in sources.py.")
+                st.caption("Common causes: no model key, a model quota (HTTP 429), or the open-data "
+                           "anchor contradicting the recall. Sources are configured in "
+                           "VERIFIED_SOURCES; providers in sources.py.")
             log_flagged_match(f"{home} vs {away}" + (f" (fixture {fixture_id})" if fixture_id else ""), "both", games_played,
                               f"Home: {hs_detail} | Away: {aw_detail}", f"{hs_src} | {aw_src}", "NO VERIFIED DATA - NO PREDICTION")
             return
@@ -287,7 +285,7 @@ def run_prediction(home, away, games_played, use_llm, fixture=None):
 
 def show_source_msg(msg, empty):
     """Show a data-source message. When the cloud LLM quota (HTTP 429 / rate limit) is the
-    reason, say so explicitly with what to do (local Ollama / daily reset at 00:00 UTC)."""
+    reason, say so explicitly with what to do (wait for the reset, or add the other key)."""
     # Show a data-source message with the right severity.
     # `empty` = "the caller got no data". Combined with error keywords in the text, that is
     # enough to distinguish three cases: quota exhausted (a warning with advice), some other
@@ -296,9 +294,9 @@ def show_source_msg(msg, empty):
     m_low = msg.lower()
     is_quota = "429" in msg or "rate_limit" in m_low or ("groq" in m_low and "rate limit" in m_low)
     if is_err and is_quota:
-        st.warning(f"Cloud LLM quota reached (Groq free tier is exhaustible - 429 rate limit): {msg} "
-                   "Tips: run Ollama locally (`ollama run llama3.2`) for unlimited local AI-mode, "
-                   "or retry after the daily reset (00:00 UTC).")
+        st.warning(f"Cloud LLM quota reached (free tier is exhaustible - 429 rate limit): {msg} "
+                   "Tips: add the OTHER provider key (Groq and Gemini have separate quotas, and "
+                   "each counts as its own source), or retry after the daily reset (00:00 UTC).")
     elif is_err:
         st.error(f"Data source unavailable: {msg}")
     else:
@@ -604,7 +602,7 @@ with tab5:
 
     **No football-website API.** There is no API-Football client, no key and no subscription in this project. Two things replace it:
     - **free open-data providers** (football-data.org, TheSportsDB, both JSON, no paid tier) supply fixtures, kickoffs and final results - the independent anchor;
-    - **independent model families** (local Ollama, Groq, Gemini) are each asked the same question about a team's recent games, and their answers are compared.
+    - **independent model families** (Groq and Google Gemini) are each asked the same question about a team's recent games, and their answers are compared. They are queried separately, not as one failover chain, because "two different families agree" is evidence and "one answered then the other was skipped" is not.
 
     **The trust ladder** - every game carries exactly one of these labels, and the UI shows it:
     1. **verified** - the models recalled a result and the open-data anchor confirms it.
