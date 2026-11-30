@@ -58,7 +58,7 @@ from datetime import datetime, timedelta
 #          Fabricated random data is no longer part of the prediction chain at all.
 # v4.5.1 = pinned the free-tier LLM models (Gemini gemini-3.8-flash -> gemini-3.5-flash-lite);
 #          a retired model ID now fails loudly by name instead of silently.
-MODEL_VERSION = "v5.2.0"
+MODEL_VERSION = "v5.2.1"
 
 
 class DataQualityError(ValueError):
