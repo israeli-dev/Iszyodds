@@ -101,7 +101,7 @@ directory names. The mapping is therefore by *responsibility*, not by path:
 | `data/evidence/` | **`evidence.py`** (new) | Done — five classes, reconciliation, audit |
 | `data/recovery/` | **`recovery.py`** (new) | Phase 5 bounded retrieval planner |
 | `features/` | `features.py` | Extend: eligibility, sample quality |
-| `features/feature_eligibility.py` | **`eligibility.py`** (new) | Phase 7 fairness engine |
+| `features/feature_eligibility.py` | **`eligibility.py`** (new) | Done — Phase 7 fairness engine |
 | `prediction/market_registry` | **`markets.py`** (new) | Phase 8 |
 | `prediction/poisson.py` | `predictor.py` | Keep |
 | `prediction/dixon_coles.py`, `elo.py`, `baseline.py` | **`models.py`** (new) | Phase 9 |
@@ -124,7 +124,7 @@ Each stage ships with tests and is complete on its own. Nothing is left half-wir
 |---|---|---|
 | **S1** ✅ | Acquisition repair: `to=`-bounded history, league-wide baseline, batched statistics, session memo | **Done.** See "Stage 1 result" below. |
 | **S2** ✅ | Evidence layer + reconciliation (Phase 4) | **Done.** See "Stage 2 result". |
-| **S3** | Eligibility / team fairness (Phase 7) | Symmetrical missing-data policy, sample-size fairness |
+| **S3** ✅ | Eligibility / team fairness (Phase 7) | Symmetrical missing-data policy, sample-size fairness |
 | **S4** ✅ | Market registry + readiness/abstention (Phases 8, 11) | **Done.** See "Stage 4 result". |
 | **S5** ✅ | Model families: Dixon-Coles, Elo, baseline, validated ensemble (Phase 9) | **Done.** See "Stage 5 result". |
 | **S6** | Calibration, uncertainty, disagreement (Phase 10) | Needs out-of-sample predictions from S5 |
@@ -443,3 +443,71 @@ specification text, and states the conflict rather than resolving it.
 * every stored observation states its provider, endpoint and timestamp — ✅
 * conflicting values from two providers are preserved, not averaged — ✅ asserted directly,
   including that no midpoint is ever produced
+
+---
+
+## Stage 3 result
+
+The team-fairness rules were correct but they lived inside `markets.py`, tangled with the market
+definitions. Two costs followed: the rules could only be read by reading market-readiness code,
+and any other caller wanting the same answer would have had to copy them — and two copies of a
+fairness rule drift. A drifted fairness rule is worse than a missing one, because it still
+looks fair.
+
+`eligibility.py` now owns the three rules and `markets.py` asks it rather than deciding.
+
+| Rule | What it prevents |
+|---|---|
+| paired features are both-or-neither | comparing a measured attack against an unmeasured defence — half a calculation wearing a comparison's clothes |
+| missing is not zero | "0 corners" and "no corners data" becoming the same number, one of which is a claim about a match |
+| three matches are not fifteen | a thin sample carrying the same weight as a season |
+
+### The asymmetry rule, asserted in both directions
+
+If one side lacks a feature it is refused for **both**. `tests/test_eligibility.py` asserts the
+mirrored case explicitly, because the mirrored case is the one that gets forgotten — the
+fairness failure mode is a better-documented team quietly gaining an advantage from being
+better documented, and it survives review precisely because one direction looks fine.
+
+Verified end to end with one team's shot data suppressed at the provider:
+
+| Side | Shots per game | Result |
+|---|---|---|
+| home | 13.0 | measured |
+| away | `None` | no data |
+
+| Market | Verdict |
+|---|---|
+| Match result (1X2) | ✅ ready, with shots noted as absent |
+| Total shots | ⛔ `shots (not published for the away team)` |
+| Shots on target | ⛔ `shots_on_target (not published for the away team)` |
+| Corners | ⛔ `corners (not published for the away team)` |
+
+The away side's missing data did not remove the home side's — it removed the comparison, which
+is the honest outcome, and 1X2 still proceeded.
+
+### Two bugs found while extracting it
+
+1. **The refusal message could be read backwards.** It said `shots (away only)`, which parses
+   equally as "only the away side has it" and "only the away side is missing it" — opposite
+   meanings. A fairness message that can be misread is not a fairness message, so it now says
+   `shots (not published for the away team)`. This was caught by writing the assertion, not by
+   reading the code.
+
+2. **`sample_size()` ignored availability.** A block marked `available: False` but still
+   carrying its old counts reported a sample it did not have — the presence-versus-usability
+   mistake again, one layer down. Fixed, and asserted.
+
+### One implementation, enforced
+
+`markets._has` and `markets._baseline_usable` are now delegates, not copies. A test asserts the
+two layers agree on every paired feature across three fixtures; if either grows its own copy,
+that test fails.
+
+### Gate S3 — met
+
+* removing one team's feature removes it for both — ✅ asserted symmetrically
+* a better-documented team never receives an advantage — ✅ the rich-versus-poor case is
+  refused and stays refused when mirrored
+* 3 matches are never treated as equivalent to 15 — ✅ a feature's own sample count governs,
+  and the smaller side governs

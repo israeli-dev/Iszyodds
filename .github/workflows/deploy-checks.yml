@@ -40,6 +40,12 @@ jobs:
       - name: Market readiness and team fairness
         run: python tests/test_markets.py
 
+      # Team fairness: a paired feature is both-or-neither in both directions, missing is not
+      # zero, and three matches are not fifteen. Asserted symmetrically, because the mirrored
+      # case is the one that gets forgotten.
+      - name: Team fairness (eligibility rules)
+        run: python tests/test_eligibility.py
+
       # Provenance: every input states its provider, endpoint and evidence class, and a
       # disagreement between sources is preserved rather than averaged away.
       - name: Evidence and provenance
