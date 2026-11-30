@@ -345,6 +345,10 @@ def predict(features, window=None):
     base["market_readiness"] = by_market
     base["match_state"] = match_state
     base["markets_ready"] = sorted(usable)
+    # The list a user can actually read a number for. Every "N of M markets" surfaced in the
+    # UI must be built from this, not from `markets_ready`, or it counts markets that have no
+    # model behind them.
+    base["markets_issued"] = sorted(m for m in usable if by_market[m].get("issued"))
     base["markets_unavailable"] = {k: v["reason"] for k, v in blocked.items()}
 
     # 1X2 and everything derived from the scoreline matrix share the same inputs: both
@@ -399,6 +403,7 @@ def predict(features, window=None):
             "match_state": match_state,
             "market_readiness": by_market,
             "markets_ready": sorted(usable),
+            "markets_issued": sorted(m for m in usable if by_market[m].get("issued")),
             "evidence": evidence_record,
         })
     except Exception as exc:
@@ -451,6 +456,7 @@ def predict(features, window=None):
         "match_state": match_state,
         "market_readiness": by_market,
         "markets_ready": sorted(usable),
+        "markets_issued": sorted(m for m in usable if by_market[m].get("issued")),
         "markets_unavailable": {k: v["reason"] for k, v in blocked.items()},
         "completeness": completeness,
         "sample": {"home_matches": home.get("n", 0), "away_matches": away.get("n", 0)},
