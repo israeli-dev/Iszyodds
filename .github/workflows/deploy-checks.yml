@@ -27,13 +27,14 @@ jobs:
       - name: Deployment guard (import surface + requirements)
         run: python tests/test_deploy.py
 
-      # Real Streamlit execution: renders all six tabs. Catches runtime errors that a
-      # static import check cannot see.
+      # The whole data path, driven by a simulated provider that mirrors the real JSON
+      # shape, status codes and quota headers. Proves the acceptance criteria: fixtures are
+      # stored canonically, features are computed without a model, the predictions are
+      # deterministic and mathematically consistent, and missing data stays missing.
+      - name: Pipeline (provider -> store -> features -> prediction)
+        run: python tests/test_pipeline.py
+
+      # Real Streamlit execution: renders every tab and drives the prediction path on a
+      # seeded store. Catches runtime errors that a static import check cannot see.
       - name: App smoke test (all tabs)
         run: python tests/test_app.py
-
-      # The evidence rules of v5.0.0: agreement -> cross-checked, anchor match -> verified,
-      # disagreement -> dropped, impossible values -> rejected. All HTTP is stubbed, so this
-      # runs with no network and no keys.
-      - name: Consensus / trust-ladder rules
-        run: python tests/test_consensus.py
