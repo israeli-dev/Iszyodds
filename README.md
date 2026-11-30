@@ -168,6 +168,8 @@ streamlit run app.py
 ```bash
 python tests/test_deploy.py      # imports, dependencies, architecture rules
 python tests/test_pipeline.py    # provider -> store -> features -> prediction, end to end
+python tests/test_markets.py     # per-market readiness and team fairness
+python tests/test_models.py      # the four model families and the ensemble gate
 python tests/test_app.py         # the Streamlit page actually runs
 ```
 
@@ -175,6 +177,14 @@ python tests/test_app.py         # the Streamlit page actually runs
 JSON shape, status codes, `errors` object and quota headers. It covers idempotent sync,
 conflict flagging, missing statistics, leakage prevention, all four refusal paths, quota
 handling and the hallucination filter.
+
+### Hosting
+
+This is a Python/Streamlit application and is hosted on Streamlit, not Vercel. The repository
+still has the Vercel GitHub App installed from an earlier experiment, so `vercel.json` turns
+automatic deployments off: Vercel cannot build a Streamlit app, and every push was reporting a
+failed check that had nothing to say about this code. Removing the Vercel app from the
+repository is the real fix; the config file keeps the noise away until that happens.
 
 ---
 

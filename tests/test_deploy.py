@@ -264,6 +264,18 @@ def main() -> int:
         check(len(markets.MARKETS) >= 8, f"{len(markets.MARKETS)} markets registered")
         # Each market must declare its requirements - an empty spec would be a market that
         # silently claims to need nothing and is therefore always "ready".
+        # ---- Vercel must not try to build this project ----
+        # It is a Streamlit app; Vercel auto-detected a framework that is not here and failed
+        # in 0s on every push. If this file is ever deleted, the failed checks come back.
+        import json as _json
+        from pathlib import Path as _Path
+        _vercel = _Path(ROOT) / "vercel.json"
+        check(_vercel.exists(), "vercel.json is present")
+        if _vercel.exists():
+            _cfg = _json.loads(_vercel.read_text(encoding="utf-8"))
+            check(_cfg.get("git", {}).get("deploymentEnabled") is False,
+                  "Vercel automatic deployments are disabled")
+
         # ---- the model layer ships too ----
         import models  # noqa: F401
         for cap in ("run_all", "ensemble", "disagreement", "build_elo_ratings",
