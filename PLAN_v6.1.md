@@ -98,9 +98,10 @@ directory names. The mapping is therefore by *responsibility*, not by path:
 | `data/ingestion/` | **`acquisition.py`** (new) | Plan history/baseline retrieval, quota-aware |
 | `data/normalization/` | `provider_apifootball.map_fixture` | Keep |
 | `data/validation/` | `validation.py` | Extend: evidence states, reconciliation |
+| `data/evidence/` | **`evidence.py`** (new) | Done — five classes, reconciliation, audit |
 | `data/recovery/` | **`recovery.py`** (new) | Phase 5 bounded retrieval planner |
 | `features/` | `features.py` | Extend: eligibility, sample quality |
-| `features/feature_eligibility.py` | **`eligibility.py`** (new) | Phase 7 fairness engine |
+| `features/feature_eligibility.py` | **`eligibility.py`** (new) | Done — Phase 7 fairness engine |
 | `prediction/market_registry` | **`markets.py`** (new) | Phase 8 |
 | `prediction/poisson.py` | `predictor.py` | Keep |
 | `prediction/dixon_coles.py`, `elo.py`, `baseline.py` | **`models.py`** (new) | Phase 9 |
@@ -122,8 +123,8 @@ Each stage ships with tests and is complete on its own. Nothing is left half-wir
 | Stage | Work | Why this order |
 |---|---|---|
 | **S1** ✅ | Acquisition repair: `to=`-bounded history, league-wide baseline, batched statistics, session memo | **Done.** See "Stage 1 result" below. |
-| **S2** | Evidence layer + reconciliation (Phase 4) | Provenance must exist before eligibility can reason about it |
-| **S3** | Eligibility / team fairness (Phase 7) | Symmetrical missing-data policy, sample-size fairness |
+| **S2** ✅ | Evidence layer + reconciliation (Phase 4) | **Done.** See "Stage 2 result". |
+| **S3** ✅ | Eligibility / team fairness (Phase 7) | Symmetrical missing-data policy, sample-size fairness |
 | **S4** ✅ | Market registry + readiness/abstention (Phases 8, 11) | **Done.** See "Stage 4 result". |
 | **S5** ✅ | Model families: Dixon-Coles, Elo, baseline, validated ensemble (Phase 9) | **Done.** See "Stage 5 result". |
 | **S6** | Calibration, uncertainty, disagreement (Phase 10) | Needs out-of-sample predictions from S5 |
@@ -360,3 +361,153 @@ never averaged away to make one confident-looking number.
 The qualification: the evidence above comes from simulated leagues, because the sandbox has no
 outbound network and no live provider response has been exercised. The harness is real; the
 verdict must be re-run on stored real results once the deployed app has them.
+
+---
+
+## Stage 2 result
+
+Audit defect A5 said observations are stored without provenance. They were: a fixture row could
+say what a score was, but not which provider published it, through which call, or whether
+anything had checked it. A number with no provenance is indistinguishable from one that was
+invented.
+
+### The five evidence classes, and what makes them enforceable
+
+| Class | Meaning |
+|---|---|
+| `VERIFIED_DIRECT` | the provider published this and it was stored unmodified |
+| `VERIFIED_DERIVED` | computed from verified values by a rule that can be re-run |
+| `ESTIMATED` | a model produced it — including our own Elo ratings |
+| `UNAVAILABLE` | the source does not have it; the value is absent, not zero |
+| `CONFLICTED` | two sources disagree and neither can be established as correct |
+
+These are not a confidence score, and the difference is the point. A probability says how
+likely an outcome is; an evidence class says how the input was obtained. Conflating them is
+how "75% likely" gets misread as "75% reliable".
+
+Three of the rules are enforced by the constructors rather than by convention, because a
+convention is something a later edit can quietly ignore:
+
+* `CONFLICTED` with fewer than two candidates raises — one value cannot conflict with itself
+* `UNAVAILABLE` carrying a value raises — a missing number is not a zero
+* two candidates holding the *same* value raise — that is corroboration, and mislabelling
+  agreement as conflict would poison the record with false alarms
+
+### Conflicting values are preserved, never averaged
+
+`reconcile()` takes every source's view of one field and returns exactly one of: a verified
+value (all agree), `UNAVAILABLE` (nobody has it), or `CONFLICTED` (they disagree). There is
+no "prefer the first provider" branch and no mean. Two providers disagreeing about a score
+does not make the truth halfway between them.
+
+A conflicted value is not merely flagged, it is **unusable**: `is_usable(CONFLICTED)` is
+`False`, so a disputed figure cannot reach the model at all.
+
+### Nothing can upgrade a classification
+
+The directive forbids a language model promoting its own output to verified. The guarantee
+here is structural: there is no function in `evidence.py` that sets an evidence class, so
+the explanation layer has no route to reclassify anything. `FEATURE_EVIDENCE` maps each input
+to the strongest class it is *allowed* to claim — goals averages are
+`VERIFIED_DERIVED`, and the Elo rating is `ESTIMATED`, because a rating we computed is a
+defensible estimate and calling it verified would overstate what it is.
+
+### Provenance is stored append-only, with its endpoint
+
+A new `observations` table records one row per claim, keyed by provider and field. It is
+**not** a column on `fixtures`, because a single column can hold only one answer — storing
+evidence on the row would force a conflict to be resolved before it could be recorded, which
+is the exact silent resolution this stage exists to prevent.
+
+Measured behaviour:
+
+| Action | Result |
+|---|---|
+| first sync, 2 observations | 2 written, 0 skipped |
+| identical re-sync | 0 written, 2 skipped (no history inflation) |
+| one value genuinely changes | 1 written, previous claim retained |
+| history read back | 3 rows — the old value survives alongside the new |
+
+Every row keeps its endpoint, class and timestamp, so a stored number can be traced to the
+call that produced it.
+
+### Interface
+
+The prediction screen gains a "Where these numbers come from" panel: a count of how many
+inputs are published or calculated, a table labelling each one, and a separate block listing
+any source disagreement with both values shown. It sits behind an expander, carries no
+specification text, and states the conflict rather than resolving it.
+
+### Gate S2 — met
+
+* every stored observation states its provider, endpoint and timestamp — ✅
+* conflicting values from two providers are preserved, not averaged — ✅ asserted directly,
+  including that no midpoint is ever produced
+
+---
+
+## Stage 3 result
+
+The team-fairness rules were correct but they lived inside `markets.py`, tangled with the market
+definitions. Two costs followed: the rules could only be read by reading market-readiness code,
+and any other caller wanting the same answer would have had to copy them — and two copies of a
+fairness rule drift. A drifted fairness rule is worse than a missing one, because it still
+looks fair.
+
+`eligibility.py` now owns the three rules and `markets.py` asks it rather than deciding.
+
+| Rule | What it prevents |
+|---|---|
+| paired features are both-or-neither | comparing a measured attack against an unmeasured defence — half a calculation wearing a comparison's clothes |
+| missing is not zero | "0 corners" and "no corners data" becoming the same number, one of which is a claim about a match |
+| three matches are not fifteen | a thin sample carrying the same weight as a season |
+
+### The asymmetry rule, asserted in both directions
+
+If one side lacks a feature it is refused for **both**. `tests/test_eligibility.py` asserts the
+mirrored case explicitly, because the mirrored case is the one that gets forgotten — the
+fairness failure mode is a better-documented team quietly gaining an advantage from being
+better documented, and it survives review precisely because one direction looks fine.
+
+Verified end to end with one team's shot data suppressed at the provider:
+
+| Side | Shots per game | Result |
+|---|---|---|
+| home | 13.0 | measured |
+| away | `None` | no data |
+
+| Market | Verdict |
+|---|---|
+| Match result (1X2) | ✅ ready, with shots noted as absent |
+| Total shots | ⛔ `shots (not published for the away team)` |
+| Shots on target | ⛔ `shots_on_target (not published for the away team)` |
+| Corners | ⛔ `corners (not published for the away team)` |
+
+The away side's missing data did not remove the home side's — it removed the comparison, which
+is the honest outcome, and 1X2 still proceeded.
+
+### Two bugs found while extracting it
+
+1. **The refusal message could be read backwards.** It said `shots (away only)`, which parses
+   equally as "only the away side has it" and "only the away side is missing it" — opposite
+   meanings. A fairness message that can be misread is not a fairness message, so it now says
+   `shots (not published for the away team)`. This was caught by writing the assertion, not by
+   reading the code.
+
+2. **`sample_size()` ignored availability.** A block marked `available: False` but still
+   carrying its old counts reported a sample it did not have — the presence-versus-usability
+   mistake again, one layer down. Fixed, and asserted.
+
+### One implementation, enforced
+
+`markets._has` and `markets._baseline_usable` are now delegates, not copies. A test asserts the
+two layers agree on every paired feature across three fixtures; if either grows its own copy,
+that test fails.
+
+### Gate S3 — met
+
+* removing one team's feature removes it for both — ✅ asserted symmetrically
+* a better-documented team never receives an advantage — ✅ the rich-versus-poor case is
+  refused and stays refused when mirrored
+* 3 matches are never treated as equivalent to 15 — ✅ a feature's own sample count governs,
+  and the smaller side governs

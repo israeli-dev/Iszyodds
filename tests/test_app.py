@@ -161,6 +161,20 @@ def main() -> int:
                 shown = " ".join(str(v) for v in model_frames[0].values.flatten())
                 for family in ("Poisson", "Dixon-Coles"):
                     check(family in shown, f"'{family}' appears in the comparison")
+            # The provenance panel: a user must be able to see which inputs are published
+            # and which are estimated.
+            # Selected by the "Input" column: the market-coverage table also has a "Status"
+            # column, so matching on that alone silently tests the wrong table.
+            evidence_frames = [df.value for df in at3.dataframe
+                               if "Input" in str(getattr(df.value, "columns", []))]
+            check(bool(evidence_frames), "input provenance table is shown")
+            if evidence_frames:
+                ev_text = " ".join(str(v) for v in evidence_frames[0].values.flatten())
+                check("Published" in ev_text or "Calculated" in ev_text,
+                      "provenance table distinguishes published from estimated inputs")
+                check("Estimated" in ev_text,
+                      "estimated inputs are labelled as such, not merged with verified ones")
+
             markdown_all = " ".join(str(m.value) for m in at3.markdown)
             check("Agreement" in markdown_all,
                   "the models' level of agreement is stated, not left implicit")

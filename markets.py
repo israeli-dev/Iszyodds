@@ -36,6 +36,8 @@ can still be a coin flip. Keeping those two ideas apart is the point of Phase 10
 
 from __future__ import annotations
 
+import eligibility
+
 READY = "READY"
 READY_WITH_LIMITATIONS = "READY_WITH_LIMITATIONS"
 PARTIALLY_READY = "PARTIALLY_READY"
@@ -45,12 +47,15 @@ ABSTAIN = "ABSTAIN"
 # Feature names used by the requirements below. They refer to keys produced by
 # features.team_features(), so the registry and the feature layer cannot drift apart
 # without a test noticing (see tests/test_markets.py).
-GOALS = "goals"                       # goals_for_per_game / goals_against_per_game
-SHOTS = "shots"                       # shots_per_game
-SHOTS_ON_TARGET = "shots_on_target"   # shots_on_target_per_game
-POSSESSION = "possession"
-CORNERS = "corners"
-BASELINE = "league_baseline"
+# The feature vocabulary and the fairness rules now live in eligibility.py, one home for
+# both. Re-exported here so every existing caller and the drift-guard test keep working -
+# a re-export is a name, not a second implementation.
+GOALS = eligibility.GOALS
+SHOTS = eligibility.SHOTS
+SHOTS_ON_TARGET = eligibility.SHOTS_ON_TARGET
+POSSESSION = eligibility.POSSESSION
+CORNERS = eligibility.CORNERS
+BASELINE = eligibility.BASELINE
 
 
 #: Every market the engine can produce. `derives_from` documents that a market is a sum
@@ -135,30 +140,18 @@ def market_names():
 def _has(feat_block, feature):
     """Does one team's feature block supply `feature` with a real value?
 
-    `None` means "not available", never zero. A legitimate zero (a team that genuinely took
-    no shots) is present as 0 and counts as available - the distinction the whole feature
-    layer is built around.
+    Delegates to eligibility.has_feature(). This wrapper exists only so the rest of this
+    module keeps its local name; there is exactly one implementation of the rule.
     """
-    if not feat_block or not feat_block.get("available"):
-        return False
-    if feature == GOALS:
-        return feat_block.get("goals_for_per_game") is not None
-    if feature == SHOTS:
-        return feat_block.get("shots_per_game") is not None
-    if feature == SHOTS_ON_TARGET:
-        return feat_block.get("shots_on_target_per_game") is not None
-    if feature == POSSESSION:
-        return feat_block.get("possession_avg") is not None
-    if feature == CORNERS:
-        return feat_block.get("corners_per_game") is not None
-    return False
+    return eligibility.has_feature(feat_block, feature)
 
 
 def _baseline_usable(baseline):
-    """A baseline is usable only when it carries the numbers the model divides by."""
-    return bool(baseline and baseline.get("available")
-                and baseline.get("home_goals_avg") is not None
-                and baseline.get("away_goals_avg") is not None)
+    """A baseline is usable only when it carries the numbers the model divides by.
+
+    Delegates to eligibility.baseline_is_usable() - one implementation, two callers.
+    """
+    return eligibility.baseline_is_usable(baseline)
 
 
 def _sample(feat_block):
@@ -200,14 +193,11 @@ def assess_market(name, feature_set):
         # A paired comparative feature must be present for BOTH sides. One side alone is not
         # enough: comparing a measured attack against an unmeasured defence is not a
         # comparison, it is half a calculation. This is the team-fairness rule of Phase 7.
-        home_ok, away_ok = _has(home, feature), _has(away, feature)
-        if not (home_ok and away_ok):
-            if not home_ok and not away_ok:
-                missing.append(f"{feature} (neither team)")
-            elif not home_ok:
-                missing.append(f"{feature} (home only)")
-            else:
-                missing.append(f"{feature} (away only)")
+        # The reason text comes from eligibility.py so the two layers cannot describe the
+        # same refusal differently.
+        pair = eligibility.pair_status(home, away, feature)
+        if not pair["usable"]:
+            missing.append(pair["reason"])
 
     for feature in spec["optional"]:
         if feature == BASELINE:

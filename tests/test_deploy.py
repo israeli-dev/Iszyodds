@@ -41,6 +41,7 @@ ROOT = Path(__file__).resolve().parent.parent
 LOCAL_MODULES = {
     "provider_apifootball", "canonical", "features", "predictor", "explain",
     "pipeline", "backtest", "validation", "acquisition", "markets", "models",
+    "evidence", "eligibility",
 }
 
 # Modules retired in v6.0.0. They still exist under legacy/ for reference, but a top-level
@@ -53,7 +54,7 @@ FAILED: list[str] = []
 SHIPPING_FILES = (
     "app.py", "provider_apifootball.py", "canonical.py", "features.py",
     "predictor.py", "explain.py", "pipeline.py", "backtest.py", "validation.py",
-    "acquisition.py", "markets.py", "models.py",
+    "acquisition.py", "markets.py", "models.py", "evidence.py", "eligibility.py",
 )
 
 
@@ -145,7 +146,7 @@ def main() -> int:
     # it is the one place allowed to call explain.explain() once the numbers are final.
     data_path = ("provider_apifootball.py", "canonical.py", "features.py",
                  "predictor.py", "backtest.py", "validation.py", "acquisition.py",
-                 "markets.py", "models.py")
+                 "markets.py", "models.py", "evidence.py", "eligibility.py")
     model_endpoints = ("generativelanguage.googleapis.com", "api.groq.com",
                        "api.openai.com", "api.anthropic.com")
     for fname in data_path:
@@ -264,6 +265,45 @@ def main() -> int:
         check(len(markets.MARKETS) >= 8, f"{len(markets.MARKETS)} markets registered")
         # Each market must declare its requirements - an empty spec would be a market that
         # silently claims to need nothing and is therefore always "ready".
+        # ---- the evidence layer ships too ----
+        import evidence  # noqa: F401
+        for cap in ("direct", "derived", "estimated", "unavailable", "conflicted",
+                    "reconcile", "audit_feature_set", "EvidenceRecord", "Observation"):
+            check(hasattr(evidence, cap), f"evidence exposes {cap}")
+        check(len(evidence.EVIDENCE_CLASSES) == 5,
+              f"{len(evidence.EVIDENCE_CLASSES)} evidence classes defined")
+        # The rule that stops a language model relabelling its own output as verified.
+        check(evidence.is_usable(evidence.CONFLICTED) is False,
+              "a conflicted value can never be used as model input")
+
+        # ---- the fairness rules live in one place ----
+        import eligibility
+        for cap in ("has_feature", "is_zero", "pair_status", "paired_usable",
+                    "sample_size", "governing_sample", "assess_feature_set",
+                    "baseline_is_usable"):
+            check(callable(getattr(eligibility, cap, None)),
+                  f"eligibility exposes {cap}()")
+        # The rule that must never regress: a paired feature needs both sides.
+        _b = {"available": True, "n": 6, "shots_per_game": 12.0}
+        _none = {"available": True, "n": 6}
+        check(eligibility.paired_usable(_b, _none, eligibility.SHOTS) is False,
+              "a paired feature is refused when only one side has it")
+        # And missing must never be read as zero.
+        check(eligibility.is_zero(_none, eligibility.SHOTS) is False,
+              "a missing value is never treated as a measured zero")
+
+        # ---- Vercel must not try to build this project ----
+        # It is a Streamlit app; Vercel auto-detected a framework that is not here and failed
+        # in 0s on every push. If this file is ever deleted, the failed checks come back.
+        import json as _json
+        from pathlib import Path as _Path
+        _vercel = _Path(ROOT) / "vercel.json"
+        check(_vercel.exists(), "vercel.json is present")
+        if _vercel.exists():
+            _cfg = _json.loads(_vercel.read_text(encoding="utf-8"))
+            check(_cfg.get("git", {}).get("deploymentEnabled") is False,
+                  "Vercel automatic deployments are disabled")
+
         # ---- the model layer ships too ----
         import models  # noqa: F401
         for cap in ("run_all", "ensemble", "disagreement", "build_elo_ratings",
