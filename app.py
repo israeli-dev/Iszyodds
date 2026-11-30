@@ -350,6 +350,59 @@ def render_prediction(result, fixture):
             })
         st.dataframe(rows_m, width="stretch", hide_index=True)
 
+    # --- where the numbers came from ---
+    evidence_payload = prediction.get("evidence") or {}
+    if evidence_payload.get("observations"):
+        with st.expander("Where these numbers come from", expanded=False):
+            summary = evidence_payload.get("summary") or {}
+            verified = summary.get("verified", 0)
+            total = summary.get("total", 0)
+            if total:
+                st.markdown(
+                    f"**{verified} of {total} inputs are published or calculated from "
+                    f"published figures.** The rest are estimated or unavailable, and each "
+                    f"is labelled below."
+                )
+
+            class_labels = {
+                "VERIFIED_DIRECT": "Published by the source",
+                "VERIFIED_DERIVED": "Calculated from published figures",
+                "ESTIMATED": "Estimated by this model",
+                "UNAVAILABLE": "Not available",
+                "CONFLICTED": "Sources disagree",
+            }
+            marks = {
+                "VERIFIED_DIRECT": "✅",
+                "VERIFIED_DERIVED": "✅",
+                "ESTIMATED": "◐",
+                "UNAVAILABLE": "—",
+                "CONFLICTED": "⚠️",
+            }
+            rows_e = []
+            for name, obs in sorted(evidence_payload["observations"].items()):
+                cls = obs.get("evidence_class")
+                pretty = name.replace("home.", "Home ").replace("away.", "Away ")
+                pretty = pretty.replace("baseline.", "League ")
+                pretty = pretty.replace("_", " ")
+                rows_e.append({
+                    "Input": pretty.strip().capitalize(),
+                    "Status": f"{marks.get(cls, '')} {class_labels.get(cls, cls)}",
+                    "Detail": obs.get("note") or "",
+                })
+            if rows_e:
+                st.dataframe(rows_e, width="stretch", hide_index=True)
+
+            conflicts = evidence_payload.get("conflicts") or []
+            if conflicts:
+                st.markdown("##### Conflicting figures")
+                st.caption("These sources disagree and are not resolved automatically. "
+                           "No prediction is made from a disputed value.")
+                for c in conflicts:
+                    options = ", ".join(
+                        f"{x.get('provider') or 'unknown'}: {x.get('value')}"
+                        for x in (c.get("candidates") or []) if isinstance(x, dict))
+                    st.markdown(f"- **{c.get('field')}** — {options}")
+
     # --- how the models compare ---
     # Every model is shown with its own answer. The headline numbers above are the model the
     # backtest currently favours; the others are here because a single number hides the fact

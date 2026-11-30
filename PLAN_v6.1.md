@@ -98,6 +98,7 @@ directory names. The mapping is therefore by *responsibility*, not by path:
 | `data/ingestion/` | **`acquisition.py`** (new) | Plan history/baseline retrieval, quota-aware |
 | `data/normalization/` | `provider_apifootball.map_fixture` | Keep |
 | `data/validation/` | `validation.py` | Extend: evidence states, reconciliation |
+| `data/evidence/` | **`evidence.py`** (new) | Done — five classes, reconciliation, audit |
 | `data/recovery/` | **`recovery.py`** (new) | Phase 5 bounded retrieval planner |
 | `features/` | `features.py` | Extend: eligibility, sample quality |
 | `features/feature_eligibility.py` | **`eligibility.py`** (new) | Phase 7 fairness engine |
@@ -122,7 +123,7 @@ Each stage ships with tests and is complete on its own. Nothing is left half-wir
 | Stage | Work | Why this order |
 |---|---|---|
 | **S1** ✅ | Acquisition repair: `to=`-bounded history, league-wide baseline, batched statistics, session memo | **Done.** See "Stage 1 result" below. |
-| **S2** | Evidence layer + reconciliation (Phase 4) | Provenance must exist before eligibility can reason about it |
+| **S2** ✅ | Evidence layer + reconciliation (Phase 4) | **Done.** See "Stage 2 result". |
 | **S3** | Eligibility / team fairness (Phase 7) | Symmetrical missing-data policy, sample-size fairness |
 | **S4** ✅ | Market registry + readiness/abstention (Phases 8, 11) | **Done.** See "Stage 4 result". |
 | **S5** ✅ | Model families: Dixon-Coles, Elo, baseline, validated ensemble (Phase 9) | **Done.** See "Stage 5 result". |
@@ -360,3 +361,85 @@ never averaged away to make one confident-looking number.
 The qualification: the evidence above comes from simulated leagues, because the sandbox has no
 outbound network and no live provider response has been exercised. The harness is real; the
 verdict must be re-run on stored real results once the deployed app has them.
+
+---
+
+## Stage 2 result
+
+Audit defect A5 said observations are stored without provenance. They were: a fixture row could
+say what a score was, but not which provider published it, through which call, or whether
+anything had checked it. A number with no provenance is indistinguishable from one that was
+invented.
+
+### The five evidence classes, and what makes them enforceable
+
+| Class | Meaning |
+|---|---|
+| `VERIFIED_DIRECT` | the provider published this and it was stored unmodified |
+| `VERIFIED_DERIVED` | computed from verified values by a rule that can be re-run |
+| `ESTIMATED` | a model produced it — including our own Elo ratings |
+| `UNAVAILABLE` | the source does not have it; the value is absent, not zero |
+| `CONFLICTED` | two sources disagree and neither can be established as correct |
+
+These are not a confidence score, and the difference is the point. A probability says how
+likely an outcome is; an evidence class says how the input was obtained. Conflating them is
+how "75% likely" gets misread as "75% reliable".
+
+Three of the rules are enforced by the constructors rather than by convention, because a
+convention is something a later edit can quietly ignore:
+
+* `CONFLICTED` with fewer than two candidates raises — one value cannot conflict with itself
+* `UNAVAILABLE` carrying a value raises — a missing number is not a zero
+* two candidates holding the *same* value raise — that is corroboration, and mislabelling
+  agreement as conflict would poison the record with false alarms
+
+### Conflicting values are preserved, never averaged
+
+`reconcile()` takes every source's view of one field and returns exactly one of: a verified
+value (all agree), `UNAVAILABLE` (nobody has it), or `CONFLICTED` (they disagree). There is
+no "prefer the first provider" branch and no mean. Two providers disagreeing about a score
+does not make the truth halfway between them.
+
+A conflicted value is not merely flagged, it is **unusable**: `is_usable(CONFLICTED)` is
+`False`, so a disputed figure cannot reach the model at all.
+
+### Nothing can upgrade a classification
+
+The directive forbids a language model promoting its own output to verified. The guarantee
+here is structural: there is no function in `evidence.py` that sets an evidence class, so
+the explanation layer has no route to reclassify anything. `FEATURE_EVIDENCE` maps each input
+to the strongest class it is *allowed* to claim — goals averages are
+`VERIFIED_DERIVED`, and the Elo rating is `ESTIMATED`, because a rating we computed is a
+defensible estimate and calling it verified would overstate what it is.
+
+### Provenance is stored append-only, with its endpoint
+
+A new `observations` table records one row per claim, keyed by provider and field. It is
+**not** a column on `fixtures`, because a single column can hold only one answer — storing
+evidence on the row would force a conflict to be resolved before it could be recorded, which
+is the exact silent resolution this stage exists to prevent.
+
+Measured behaviour:
+
+| Action | Result |
+|---|---|
+| first sync, 2 observations | 2 written, 0 skipped |
+| identical re-sync | 0 written, 2 skipped (no history inflation) |
+| one value genuinely changes | 1 written, previous claim retained |
+| history read back | 3 rows — the old value survives alongside the new |
+
+Every row keeps its endpoint, class and timestamp, so a stored number can be traced to the
+call that produced it.
+
+### Interface
+
+The prediction screen gains a "Where these numbers come from" panel: a count of how many
+inputs are published or calculated, a table labelling each one, and a separate block listing
+any source disagreement with both values shown. It sits behind an expander, carries no
+specification text, and states the conflict rather than resolving it.
+
+### Gate S2 — met
+
+* every stored observation states its provider, endpoint and timestamp — ✅
+* conflicting values from two providers are preserved, not averaged — ✅ asserted directly,
+  including that no midpoint is ever produced

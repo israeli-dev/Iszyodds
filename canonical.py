@@ -76,6 +76,29 @@ CREATE TABLE IF NOT EXISTS fixture_changes (
     observed_at         TEXT
 );
 
+-- Every observation ever recorded, one row per (field, provider, value).
+--
+-- Why not an `evidence_class` column on `fixtures`: a fixture field can be stated by more
+-- than one provider and the two can disagree. A single column can only hold one answer, so
+-- storing evidence on the row forces a conflict to be resolved before it is recorded - the
+-- exact silent resolution the pipeline must not perform. Here every candidate keeps its own
+-- row and the conflict stays visible.
+CREATE TABLE IF NOT EXISTS observations (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider            TEXT,
+    provider_fixture_id TEXT,
+    field               TEXT    NOT NULL,
+    value               TEXT,
+    evidence_class      TEXT    NOT NULL,
+    endpoint            TEXT,
+    observed_at         TEXT,
+    derived_from        TEXT,          -- comma-separated field names, for DERIVED
+    note                TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_observations_fixture
+    ON observations (provider, provider_fixture_id);
+
 -- Raw per-match statistics. One row per fixture per side; the values are whatever the
 -- provider published. NULL means "not published", never "zero".
 CREATE TABLE IF NOT EXISTS match_stats (
@@ -263,6 +286,84 @@ def store_fixtures(fixtures, kind="fixtures", db_path=None):
              1, json.dumps(counts)),
         )
     return counts
+
+
+def record_observation(conn, provider, fixture_id, obs):
+    """Append one observation. Never updates an existing row.
+
+    An observation is a statement that a source made a claim at a moment in time. Overwriting
+    it would erase the history that makes the provenance auditable, so this only inserts.
+    A repeated identical claim is deduplicated by the caller via observations_for(), not by
+    mutating history here.
+    """
+    conn.execute(
+        "INSERT INTO observations "
+        "(provider, provider_fixture_id, field, value, evidence_class, endpoint, "
+        " observed_at, derived_from, note) VALUES (?,?,?,?,?,?,?,?,?)",
+        (provider, str(fixture_id), obs.field,
+         None if obs.value is None else str(obs.value),
+         obs.evidence_class, obs.endpoint, obs.observed_at or utc_now(),
+         ",".join(obs.derived_from) if obs.derived_from else None, obs.note),
+    )
+
+
+def store_observations(fixture_id, observations, provider="api-football", db_path=None):
+    """Store a collection of EvidenceRecord-style observations for one fixture.
+
+    Returns (written, skipped). Skipped counts claims identical to the newest stored claim for
+    the same field and provider - a re-sync must not inflate the history with copies of the
+    same fact, but a genuinely changed value is always written.
+    """
+    written = skipped = 0
+    with connect(db_path) as conn:
+        latest = {}
+        for row in conn.execute(
+            "SELECT field, value, evidence_class FROM observations "
+            "WHERE provider=? AND provider_fixture_id=? ORDER BY id",
+            (provider, str(fixture_id)),
+        ).fetchall():
+            latest[row["field"]] = (row["value"], row["evidence_class"])
+
+        for obs in observations:
+            current = (None if obs.value is None else str(obs.value), obs.evidence_class)
+            if latest.get(obs.field) == current:
+                skipped += 1
+                continue
+            record_observation(conn, provider, fixture_id, obs)
+            latest[obs.field] = current
+            written += 1
+    return written, skipped
+
+
+def observations_for(fixture_id, provider="api-football", db_path=None):
+    """Every stored claim for a fixture, newest last, with its provenance intact.
+
+    Returned as plain dicts rather than Observation objects so canonical.py stays free of a
+    dependency on evidence.py - the store should not need the classification rules to read
+    back what it wrote.
+    """
+    with connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM observations WHERE provider=? AND provider_fixture_id=? "
+            "ORDER BY id ASC",
+            (provider, str(fixture_id)),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def record_endpoint(provider, endpoint, kind="fixtures", note="", db_path=None):
+    """Remember which provider call produced a batch of data.
+
+    The `sync_log` already records that a sync happened; this records WHERE it read from, so
+    a stored value can be traced back to the exact request that returned it.
+    """
+    with connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO sync_log (started_at, finished_at, kind, requested, stored, ok, note) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (utc_now(), utc_now(), kind, 0, 0, 1,
+             json.dumps({"endpoint": endpoint, "note": note})),
+        )
 
 
 def store_statistics(fixture_id, stats_by_side, provider="api-football", db_path=None):

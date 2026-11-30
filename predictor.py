@@ -380,6 +380,14 @@ def predict(features, window=None):
     completeness = data_completeness(features)
     min_matches = min(home.get("n", 0), away.get("n", 0))
 
+    # Build the provenance record for the inputs this prediction consumes.
+    try:
+        import evidence as _evidence
+        evidence_record = _evidence.audit_feature_set(features).to_dict()
+    except Exception as exc:                      # provenance must never break a prediction
+        evidence_record = {"summary": {"has_conflict": False},
+                           "error": f"{type(exc).__name__}: {exc}"}
+
     # Run the independent model families. Imported here rather than at module scope because
     # models.py imports predictor.py for the shared maths - a cycle that Python tolerates
     # only if one side imports lazily.
@@ -417,7 +425,10 @@ def predict(features, window=None):
         "completeness": completeness,
         "sample": {"home_matches": home.get("n", 0), "away_matches": away.get("n", 0)},
         "calculation_notes": notes,
-        # Phase 9/10: every independent model's own answer, plus how far apart they are.
+        # Phase 4: where each input came from and how it should be described. The user must
+        # be able to see that the goals figures are published-and-aggregated while the Elo
+        # rating is our own estimate - a single "confidence" number cannot say that.
+        "evidence": evidence_record,
         # The reported probabilities above remain the incumbent Poisson model when no
         # validated ensemble exists - the comparison is shown, not silently averaged in.
         "models": models_out,
