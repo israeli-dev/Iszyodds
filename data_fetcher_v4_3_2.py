@@ -1046,16 +1046,25 @@ def fetch_v4_3_stats(team, venue, games_played=5, use_llm=True, mode="strict", b
     return form, form, msg, detail, flag
 
 def fetch_team_data(team, venue, games_played=5, use_llm=True, mode="strict", before=None, season_games=15):
-    """Main data chain (v5.0.0): MULTI-SOURCE RECALL verified by consensus + open data.
+    """Main data chain (v5.1.0): OPEN DATA FIRST, then multi-model recall, then an audit.
 
-    There is no football-site stats API any more. Instead the same question is put to
-    several INDEPENDENT model families, and the answers are audited two ways:
+    Order matters, and v5.0.0 had it backwards: it asked the models to REMEMBER results and
+    used the open data only to veto those memories. A recorded final score is better evidence
+    than any memory of it, so now:
 
-        1. an open-data anchor (football-data.org / TheSportsDB) confirms the RESULT
-        2. the models must agree with each other for the result to be "cross-checked"
+        1. the anchor (football-data.org / TheSportsDB) supplies real results first - those
+           games are `consensus-verified` and cost no model call at all;
+        2. independent model families recall whatever the anchor does not cover;
+        3. `consensus.merge_sources()` audits the two together: agreement is evidence,
+           disagreement is labelled (`consensus-disputed`) rather than hidden, and only a
+           contradiction from the anchor (a real score) removes a game.
+
+    If the anchor already produced enough games the models are skipped entirely, which is
+    both faster and more trustworthy. A rate-limited free model no longer decides whether
+    you see a match.
 
     Returns (form_games, season_games, msg, detail, flag):
-        form_games  : audited games (source = consensus-verified / -checked / -single)
+        form_games  : audited games (consensus-verified / -checked / -single / -disputed)
         season_games: always None - no source can recall 15 venue games reliably
         flag        : True when nothing trustworthy was obtained (caller must NOT predict)
 
@@ -1063,17 +1072,33 @@ def fetch_team_data(team, venue, games_played=5, use_llm=True, mode="strict", be
     compatibility. `before` is still the anti-leakage cutoff and is enforced twice: on the
     model output and again against the anchor's dates.
     """
-    from consensus import merge_sources, summarise, anchor_disagreed, CONSENSUS_SINGLE
+    from consensus import (merge_sources, summarise, anchor_disagreed, sources_disagreed,
+                           CONSENSUS_VERIFIED, CONSENSUS_SINGLE)
     from sources import result_anchor, provider_summary
 
     _api_unused, groq_key = get_secrets()
     cutoff = str(before)[:10] if before else None
 
-    # ---------- 1) gather independent recall ----------
-    # Each entry must be a DIFFERENT model family, otherwise "agreement" is meaningless.
-    per_source = {}
+    # ---------- 1) THE ANCHOR FIRST: recorded results, no model involved ----------
+    # This is where coverage comes from. Free providers know far more of a team's recent
+    # results than a rate-limited free model can recall, and a recorded score needs no
+    # second opinion. Enforced as a hard cost saver too: once we have enough anchored games
+    # there is nothing left for the models to add.
     notes = []
-    if use_llm:
+    try:
+        anchor = result_anchor(team, venue, before=before, n=max(games_played, 5))
+    except Exception as e:
+        anchor = {}
+        notes.append(f"anchor unavailable: {e}")
+    if cutoff:
+        anchor = {d: g for d, g in anchor.items() if d < cutoff}
+
+    per_source = {}
+    needed = max(games_played, LLM_MIN_GAMES)
+    if len(anchor) >= needed:
+        notes.append(f"models skipped: {len(anchor)} anchored games were enough")
+    elif use_llm:
+        # ---------- 2) independent recall, only for what the anchor does not cover -------
         data, _raw, msg, _detail, flagged = try_ollama_lenient(
             team, venue, games_played, before=before)
         if data:
@@ -1091,21 +1116,16 @@ def fetch_team_data(team, venue, games_played=5, use_llm=True, mode="strict", be
         else:
             notes.append("cloud: no GROQ_API_KEY / GOOGLE_API_KEY")
 
-    if not per_source:
+    if not per_source and not anchor:
         reason = "; ".join(notes) or "LLM path disabled"
         log_flagged_match(team, venue, games_played, reason, "no-source",
                           "FLAGGED - NO GENUINE DATA")
         return None, None, f"FLAGGED - {reason}", "no recall and no anchor available", True
 
-    # ---------- 2) the independent anchor (real results, open data) ----------
-    try:
-        anchor = result_anchor(team, venue, before=before, n=max(games_played, 5))
-    except Exception as e:
-        anchor = {}
-        notes.append(f"anchor unavailable: {e}")
-
     # ---------- 3) merge + audit ----------
-    games, report = merge_sources(per_source, anchor_goals=anchor)
+    # The anchor is passed with its venue so anchored dates that NO model mentioned still
+    # become games. Without that, open data could only veto a memory, never supply the data.
+    games, report = merge_sources(per_source, anchor_goals=anchor, anchor_venue=venue)
     if not games:
         detail = "; ".join(report[:3]) if report else "no game survived the audit"
         log_flagged_match(team, venue, games_played, detail, "consensus-rejected",
@@ -1119,8 +1139,10 @@ def fetch_team_data(team, venue, games_played=5, use_llm=True, mode="strict", be
     # ---------- 4) how much evidence survived? ----------
     # A single game is not a form trend, and a claim of "agreement" from a source that did
     # not actually answer is fiction. Both are checked before any label is handed out.
-    detail = (f"{summarise(games)} | sources: {', '.join(sorted(per_source))} | "
-              f"anchor: {'yes' if len(anchor) else 'none'} | {provider_summary()}")
+    detail = (f"{summarise(games)} | sources: {', '.join(sorted(per_source)) or 'open data only'} | "
+              f"anchor: {len(anchor)} game(s) | {provider_summary()}")
+    if sources_disagreed(report):
+        detail += " | some results disputed: sources disagreed and nothing settled it"
     if report:
         detail += f" | audit: {'; '.join(report[:3])}"
 
@@ -1130,6 +1152,8 @@ def fetch_team_data(team, venue, games_played=5, use_llm=True, mode="strict", be
             # Say WHY the list is thin: an anchor contradicted the models, so those games were
             # dropped. Otherwise the message invites the user to "just retry", which is wrong.
             reason += " - open data contradicted the models on the rest"
+        elif not anchor:
+            reason += " - no open-data provider covered these fixtures"
         log_flagged_match(team, venue, games_played, reason, "consensus-too-thin",
                           "FLAGGED - NOT ENOUGH EVIDENCE")
         return None, None, f"FLAGGED - {reason}", detail, True
@@ -1141,12 +1165,16 @@ def fetch_team_data(team, venue, games_played=5, use_llm=True, mode="strict", be
     #   no anchor at all      -> models only: cross-checked, never "verified"
     #   every game single     -> one source, unconfirmed
     anchored = sum(1 for g in games if g.get("source") == "consensus-verified")
+    disputed = sum(1 for g in games if g.get("source") == "consensus-disputed")
     if anchored:
         label = f"MULTI-SOURCE VERIFIED ({anchored}/{len(games)} results confirmed by open data)"
     elif anchor_disagreed(report):
         # The anchor knew these dates and contradicted the models. That is a much stronger
         # warning than "no anchor": an independent source actively says the recall is wrong.
         label = "MULTI-SOURCE RECALL (open data CONTRADICTED these results - treat as weak)"
+    elif disputed:
+        label = (f"DISPUTED data ({disputed}/{len(games)} results the sources disagreed on) "
+                 f"- shown at lowest trust, stake capped")
     elif anchor:
         label = "MULTI-SOURCE RECALL (anchor had no matching game, results unconfirmed)"
     elif all(g.get("source") == CONSENSUS_SINGLE for g in games):

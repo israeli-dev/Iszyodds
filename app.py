@@ -120,7 +120,10 @@ with st.sidebar:
             "available yet)\n"
             "3. **single source** - one model recalled it and nothing could confirm it; the "
             "stake is capped\n"
-            "4. disagreement, or no data -> **no prediction** (nothing is invented)\n\n"
+            "4. **disputed** - sources disagreed and nothing settled it. The match is still "
+            "shown (hiding it helps nobody) at the lowest trust, with the stake capped\n"
+            "5. no data at all, or a score the open data contradicts -> **no prediction** "
+            "(nothing is invented)\n\n"
             "**Open-data providers:**"
         )
         for _sid, _info in VERIFIED_SOURCES.items():
@@ -232,6 +235,9 @@ def run_prediction(home, away, games_played, use_llm, fixture=None):
         confidence = data_confidence(h_form + a_form)
         badge = {
             "verified": " ✅ verified data",
+            "cross-checked": " 🧠 cross-checked between independent models",
+            "single source": " 🧠 single source - unconfirmed",
+            "disputed": " ⚖️ disputed - sources disagree, weakest evidence",
             "recalled+cross-checked": " 🧠 recalled + cross-checked",
             "recalled (unverified)": " 🧠 recalled (unverified - no independent check)",
             "partial": " ⚠️ partial data",
@@ -313,13 +319,15 @@ def render_scan_result(r, i):
         st.write(f"{r['status_text']}{badge} | Stake **${r['stake']:.0f}** ({r['stake_label']}) | Verified: {r['verified']} | diff {r['diff']:.1f}")
         st.write(f"📌 Fixture #{r['fixture_id']} — kickoff {ku} UTC / {kl}" + (f" — result {r['result']}" if r.get("result") else ""))
         tier_names = {0: "verified (open data agrees)", 1: "cross-checked (models agree)",
-                      2: "single source (unconfirmed)", 3: "no usable data"}  # tier -> words
+                      2: "single source (unconfirmed)", 3: "weak: disputed or unused"}  # tier -> words
         st.caption(f"Data: {tier_names.get(r.get('data_tier', 0), '?')} | Home src: {r['home_src']} | Away src: {r['away_src']}")
     log_prediction_v2({
         "fixture_id": r["fixture_id"], "home": r["home"], "away": r["away"], "league": r["league"],
         "kickoff_utc": ku, "kickoff_local": kl, "as_of": str(r.get("kickoff") or ""), "mode": mode,
         "home_source": r["home_src"], "away_source": r["away_src"],
-        "data_quality": "VERIFIED (open-data anchor agrees)" if r["verified"] else "cross-checked / single source",
+        "data_quality": ("VERIFIED (open-data anchor agrees)" if r["verified"]
+                         else ("DISPUTED (sources disagreed)" if r.get("data_tier") == 3
+                               else "cross-checked / single source")),
         "prediction": r["pred"], "status": r["status_text"], "stake": f"${r['stake']:.0f} ({r['stake_label']})",
         "bankroll": bankroll, "is_unverified": not r["verified"], "diff": r["diff"], "result": r.get("result", ""),
     })
@@ -436,7 +444,7 @@ with tab2:
         d = st.date_input("Match date", value=lagos_today(), key="bulk_date")
     with c2:
         max_scan = st.slider("Matches to scan", 5, 15, 10, key="bulk_scan")
-    st.caption("Matches of that day that are not finished (today/future) are scanned; ranked by data quality first (verified by open data > cross-checked by models > single source), then by safety.")
+    st.caption("Matches of that day that are not finished (today/future) are scanned; ranked by data quality first (verified by open data > cross-checked by models > single source > disputed), then by safety.")
     # `width='stretch'` makes the button fill the column width (newer Streamlit API).
     if st.button("🔍 Fetch safe matches", width='stretch'):
         with st.spinner(f"Scanning up to {max_scan} matches of {d.isoformat()} and predicting each..."):
@@ -602,11 +610,15 @@ with tab5:
     1. **verified** - the models recalled a result and the open-data anchor confirms it.
     2. **cross-checked** - two or more independent model families agree, but no anchor covers that competition.
     3. **single source** - one model recalled it and nothing confirms it. Recorded, but stake-capped and never called verified.
-    4. **no prediction** - sources disagree with no anchor to break the tie, or nothing was returned. The match is dropped, not guessed.
+    4. **disputed** - sources disagreed and no open-data result settled it. The match is still shown, because hiding it prevents you from judging it at all; it carries the majority answer (always one that a source actually recalled, never an average), the weakest badge, and the capped stake.
+    5. **no prediction** - nothing was returned, or the open data actively contradicts the recall. A recorded score outranks any memory of it, so that case is dropped rather than averaged.
+
+    **Open data comes first, on purpose.** For a finished match the provider's recorded result is used directly - no model is asked to remember it. Models only fill in what the providers do not cover, which is why the app keeps working when a free model is rate-limited.
 
     **Missing values stay missing.** Per-match detail such as xG, shots and possession has no free open-data source, so it is often `None`. It is listed in `missing_fields` and the model works around it - it is never replaced with an invented number to make a prediction look complete.
 
-    **Honest limits.** Consensus is not truth: two models can share the same wrong memory. An anchor confirms *results*, not performance detail. football-data.org's free tier covers major competitions only, so minor leagues typically land at cross-checked or single-source.
+    **Honest limits.** Consensus is not truth: two models can share the same wrong memory. An anchor confirms *results*, not performance detail. football-data.org's free tier covers major competitions only, so minor leagues typically land at cross-checked, single-source or disputed. A disputed pick is
+    shown so you can see it - it is not evidence you should bet on.
 
     **No future-data leakage:** when a fixture is selected, team form is fetched with `before=<kickoff>`, so a past match is predicted only from information available before it kicked off. The cutoff is enforced twice - on the model output and on the anchor's dates. The Backtest tab runs a past date and scores picks against actual results, and skips any match without a real final score.
 
@@ -614,7 +626,7 @@ with tab5:
 
     **Honest accuracy:** earlier "85% accuracy" claims were not reproducible and were removed - measure real accuracy with the Backtest tab on past dates.
 
-    **Where the data comes from:** "today" is the current date in Lagos time (providers mostly publish UTC); today's list = all unplayed + live matches of that day, finished excluded. Safe matches scans up to 10 matches of the chosen day, widening the window by up to 2 days through the same providers when the day is genuinely empty, and ranks by data quality first (verified > cross-checked > single source), then by safety. The Ask tab understands day queries ("today's matches", "predict any 3 matches on 2026-11-05", "top 5 games tomorrow") and runs predictions for that day's top matches. Provider responses are cached 10 minutes to respect the free rate limits (football-data.org: 10 requests/minute). Provider errors, rate limits and missing keys are reported explicitly instead of showing "no fixtures".
+    **Where the data comes from:** "today" is the current date in Lagos time (providers mostly publish UTC); today's list = all unplayed + live matches of that day, finished excluded. Safe matches scans up to 10 matches of the chosen day, widening the window by up to 2 days through the same providers when the day is genuinely empty, and ranks by data quality first (verified > cross-checked > single source > disputed), then by safety. The Ask tab understands day queries ("today's matches", "predict any 3 matches on 2026-11-05", "top 5 games tomorrow") and runs predictions for that day's top matches. Provider responses are cached 10 minutes to respect the free rate limits (football-data.org: 10 requests/minute). Provider errors, rate limits and missing keys are reported explicitly instead of showing "no fixtures".
     """)
 
 # ============================================================================

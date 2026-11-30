@@ -1,4 +1,4 @@
-# Iszyodds V5.0.0 — LLM-based, multi-source verified predictions
+# Iszyodds V5.1.0 — LLM-based, multi-source verified predictions
 
 Two ideas drive this version:
 
@@ -31,7 +31,7 @@ Key idea to keep in mind: every game dict carries a `source` label
 (`consensus-verified` → `consensus-checked` → `consensus-single`). Only the first is ever
 presented as verified, and that label is what drives the stake size.
 
-## Data sources (v5.0.0) — verified, cross-checked, single source, or no prediction
+## Data sources (v5.1.0) — open data first, then multi-model consensus
 
 **There is no mode toggle.** A single fixed chain runs on every request:
 
@@ -49,10 +49,28 @@ Fabricated random data is **not part of the prediction chain** — it was the ca
 
 | Label | Condition | Stake |
 | --- | --- | --- |
-| `consensus-verified` | models recalled a result **and** the open-data anchor confirms it | full |
-| `consensus-checked` | 2+ independent model families agree; no anchor covers that competition | normal |
+| `consensus-verified` | the open-data anchor has a **recorded result** (used directly — no model needed), or models recall it and the anchor confirms | full |
+| `consensus-checked` | 2+ independent model families agree (a clear majority counts); no anchor covers that competition | normal |
 | `consensus-single` | one source only — recorded, never called verified | capped |
-| *(dropped)* | sources disagree with no anchor to break the tie, or impossible values | no pick |
+| `consensus-disputed` | sources disagreed and nothing settled it — **kept and labelled**, majority answer (always one a source actually recalled, never an average) | capped |
+| *(dropped)* | nothing returned, or the open data **contradicts** the recall, or impossible values | no pick |
+
+### Coverage: why matches are no longer hidden
+
+Two rules used to make matches vanish, and both are gone in v5.1.0:
+
+1. **The anchor was only a veto.** Models were asked to *remember* results and open data could
+   only reject the memories. Now the anchor is asked **first**: a provider's recorded score is
+   used directly, and if it supplies enough games the models are not called at all — faster, more
+   reliable, and immune to a rate-limited free model.
+2. **Disagreement hid the match.** If two models remembered different scores, the game was
+   dropped and you saw nothing. It is now kept as `consensus-disputed` at the bottom of the
+   ladder with the capped stake. Hiding it did not make the app more honest, only less useful:
+   you can judge a badged weak pick, but you cannot judge a match that is not there.
+
+What still stops a pick: nothing retrieved at all, fewer than `LLM_MIN_GAMES` audited games, an
+impossible value, or an open-data result that **contradicts** the recall. A recorded score
+outranks any memory, so that last case is dropped rather than averaged.
 
 Rules enforced in `consensus.merge_sources()`:
 
@@ -64,10 +82,11 @@ Rules enforced in `consensus.merge_sources()`:
   them. They are never defaulted — that is the difference between "verified data" and "a guess
   dressed up as data".
 - **An anchor outranks consensus.** If the models and the open data disagree on a result, the
-  game is dropped rather than averaged.
+  game is dropped rather than averaged. If models disagree with each other, the game is kept
+  but labelled `disputed` with the majority answer — never an invented average.
 
 > **Honest limits.** Consensus is not truth: two models can share the same wrong memory, which is
-> why `cross-checked` is deliberately weaker than `verified`. An anchor confirms *results*, not
+> why `cross-checked` is deliberately weaker than `verified`, and `disputed` is weaker still. An anchor confirms *results*, not
 > performance detail (xG, shots, possession have no free open-data source at this tier, so they
 > are usually `None` and are listed in `missing_fields`). football-data.org's free tier covers
 > major competitions only, so minor leagues typically land at `cross-checked` or `single source`.
