@@ -137,7 +137,7 @@ def main() -> int:
                   else f"raised: {[str(e.value)[:200] for e in list(at3.exception)]}")
 
             metrics = {m.label: m.value for m in at3.metric}
-            for label in ("Home win", "Draw", "Away win", "Data completeness"):
+            for label in ("Home win", "Draw", "Away win", "Inputs present"):
                 check(label in metrics, f"'{label}' is displayed ({metrics.get(label)})")
 
             # A probability must be a percentage, not a raw 0-1 float leaking to the UI.
@@ -176,8 +176,23 @@ def main() -> int:
                       "estimated inputs are labelled as such, not merged with verified ones")
 
             markdown_all = " ".join(str(m.value) for m in at3.markdown)
-            check("Agreement" in markdown_all,
-                  "the models' level of agreement is stated, not left implicit")
+
+            # Probability and data quality must be separate on screen, with separate words.
+            # The old design headed this block "Confidence", which let a statement about the
+            # inputs read as a statement about the outcome.
+            check("Data quality" in markdown_all,
+                  "the input-quality block is headed by what it measures")
+            check("Confidence" not in markdown_all,
+                  "nothing on screen calls input completeness 'confidence'")
+            metric_labels = [m.label for m in at3.metric]
+            check("Model ambiguity" in metric_labels,
+                  f"model ambiguity is shown separately ({metric_labels})")
+            check("Models agree" in metric_labels,
+                  "model agreement is shown separately")
+            check("Calibration" in metric_labels,
+                  "calibration is shown separately")
+            check("Markets available" in metric_labels,
+                  "market readiness is shown separately")
             # No instruction or specification text in the UI.
             check("Phase" not in markdown_all and "directive" not in markdown_all.lower(),
                   "no spec text leaks into the interface")

@@ -284,8 +284,20 @@ def render_team_panel(label, feat, side_name):
         st.caption(windows_note)
 
 
+def _calibration_word(status):
+    """A short, honest word for the calibration state."""
+    return {
+        "CALIBRATED": "Checked",
+        "OVER_CONFIDENT": "Too high",
+        "UNDER_CONFIDENT": "Too low",
+        "MIXED": "Uneven",
+        "INSUFFICIENT": "Too few results",
+        "UNKNOWN": "Not measured",
+    }.get(status, "Not measured")
+
+
 def render_prediction(result, fixture):
-    """The model output block: probabilities, scorelines, confidence, and the caveats."""
+    """The model output block: probabilities, scorelines, data quality, and the caveats."""
     prediction = result.get("prediction")
     if not prediction or not prediction.get("available"):
         st.warning(f"No prediction for this match. **{(prediction or {}).get('reason') or result.get('reason')}**")
@@ -296,7 +308,9 @@ def render_prediction(result, fixture):
     probs = prediction["probabilities"]
     xg = prediction.get("expected_goals") or {}
     completeness = prediction.get("completeness") or {}
-    confidence = prediction.get("confidence")
+    # Named for what it measures. The value describes how much input data was present, and
+    # the variable name now says so instead of implying a claim about the outcome.
+    data_quality_level = prediction.get("data_quality_level") or prediction.get("confidence")
 
     # --- headline ---
     st.markdown("#### Model output")
@@ -349,6 +363,42 @@ def render_prediction(result, fixture):
                 "Detail": m.get("reason", ""),
             })
         st.dataframe(rows_m, width="stretch", hide_index=True)
+
+    # --- the five things that must not be merged ---
+    outlook_payload = prediction.get("outlook") or {}
+    if outlook_payload and not outlook_payload.get("error"):
+        unc = outlook_payload.get("model_uncertainty") or {}
+        dis = outlook_payload.get("disagreement") or {}
+        ready = outlook_payload.get("readiness") or {}
+        cal_status = (outlook_payload.get("calibration") or {}).get("status")
+
+        cols = st.columns(4)
+        cols[0].metric("Model ambiguity",
+                       (unc.get("level") or "-").capitalize(),
+                       help="How undecided the model is about this match. Separate from "
+                            "how good the data is.")
+        cols[1].metric("Models agree",
+                       (dis.get("level") or "n/a").capitalize(),
+                       help="How close the independent models are to each other.")
+        cols[2].metric("Markets available",
+                       f"{ready.get('markets_ready', 0)}/{ready.get('markets_total', 0)}",
+                       help="Markets the evidence currently supports.")
+        cols[3].metric("Calibration",
+                       _calibration_word(cal_status),
+                       help="Whether a stated probability has matched how often it actually "
+                            "happened, measured on past results.")
+
+        with st.expander("What each of these means"):
+            st.markdown(
+                "**Probability** is the chance of each result. **Data quality** is how much "
+                "evidence sits behind it. **Model ambiguity** is how undecided the model is "
+                "about this particular match. **Agreement** is how far the independent "
+                "models are from each other. **Calibration** is whether a stated "
+                "probability has actually happened that often."
+            )
+            st.caption("These are kept separate on purpose. A high probability from thin "
+                       "data, or a confident-looking number where the models disagree "
+                       "badly, are different problems and are shown as such.")
 
     # --- where the numbers came from ---
     evidence_payload = prediction.get("evidence") or {}
@@ -453,16 +503,25 @@ def render_prediction(result, fixture):
         st.dataframe([{"Scoreline": s["score"], "Probability": pct(s["probability"])}
                       for s in scores[:6]], width="stretch", hide_index=True)
     with right:
-        st.markdown("##### Confidence")
-        st.metric("Data completeness", f"{completeness.get('percent', 0):.0f}%")
-        st.caption(f"Model confidence: **{confidence}**")
+        # Headed "Data quality", not "Confidence". The value below has always measured how
+        # much input data was present; calling it confidence invited reading it as a claim
+        # about the outcome, and the two are different questions.
+        outlook = prediction.get("outlook") or {}
+        quality = outlook.get("data_quality") or {}
+        st.markdown("##### Data quality")
+        st.metric("Inputs present", f"{completeness.get('percent', 0):.0f}%")
+        quality_level = quality.get("level") or data_quality_level
+        st.caption(f"How well documented: **{quality_level}**")
         missing = completeness.get("missing") or []
         if missing:
             st.warning("Missing inputs: " + ", ".join(missing))
         else:
-            st.success("All model inputs present.")
-        st.caption("Confidence describes data completeness, not a guarantee. A 60% favourite "
-                   "loses four times in ten.")
+            st.success("All inputs present.")
+        if (quality.get("conflicted_inputs") or 0) > 0:
+            st.warning(f"{quality['conflicted_inputs']} input(s) are disputed between "
+                       f"sources and are not used.")
+        st.caption("This describes the evidence behind the numbers, not the outcome. A 60% "
+                   "favourite still loses four times in ten.")
 
     # --- how the number was reached ---
     with st.expander("How this was calculated"):
@@ -753,7 +812,7 @@ with tab_day:
             writer = csv.writer(buffer)
             writer.writerow(["fixture_id", "home", "away", "league", "kickoff_utc",
                              "home_win", "draw", "away_win", "over_2.5", "btts_yes",
-                             "confidence", "completeness", "predicted", "reason"])
+                             "data_quality_level", "completeness", "predicted", "reason"])
             for r in card:
                 fx = r.get("fixture") or {}
                 p = (r.get("prediction") or {}).get("probabilities") or {}
@@ -762,7 +821,8 @@ with tab_day:
                     fx.get("league_name"), fx.get("kickoff_utc"),
                     p.get("home_win"), p.get("draw"), p.get("away_win"),
                     p.get("over_2.5"), p.get("btts_yes"),
-                    (r.get("prediction") or {}).get("confidence"),
+                    ((r.get("prediction") or {}).get("data_quality_level")
+                     or (r.get("prediction") or {}).get("confidence")),
                     ((r.get("prediction") or {}).get("completeness") or {}).get("percent"),
                     r.get("ok"), r.get("reason"),
                 ])
@@ -902,7 +962,10 @@ changes nothing about the prediction.
 - It does not return a stake or a profit estimate. Any staking figure would need real odds
   and a measured edge, and inventing either is how prediction apps mislead people.
 - Bookmaker odds, and therefore no "value bet" claim, are not used.
-- Confidence is about data completeness, not about certainty.
+- Data quality describes the evidence behind the numbers, not the certainty of the outcome.
+- A high probability is not a high confidence. They are reported separately, because a 70%
+  favourite backed by two matches and a 70% favourite backed by a season are not the same
+  claim, even though they are the same number.
 """)
 
 

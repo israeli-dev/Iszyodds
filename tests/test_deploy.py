@@ -41,7 +41,7 @@ ROOT = Path(__file__).resolve().parent.parent
 LOCAL_MODULES = {
     "provider_apifootball", "canonical", "features", "predictor", "explain",
     "pipeline", "backtest", "validation", "acquisition", "markets", "models",
-    "evidence", "eligibility",
+    "evidence", "eligibility", "calibration",
 }
 
 # Modules retired in v6.0.0. They still exist under legacy/ for reference, but a top-level
@@ -54,7 +54,7 @@ FAILED: list[str] = []
 SHIPPING_FILES = (
     "app.py", "provider_apifootball.py", "canonical.py", "features.py",
     "predictor.py", "explain.py", "pipeline.py", "backtest.py", "validation.py",
-    "acquisition.py", "markets.py", "models.py", "evidence.py", "eligibility.py",
+    "acquisition.py", "markets.py", "models.py", "evidence.py", "eligibility.py", "calibration.py",
 )
 
 
@@ -146,7 +146,7 @@ def main() -> int:
     # it is the one place allowed to call explain.explain() once the numbers are final.
     data_path = ("provider_apifootball.py", "canonical.py", "features.py",
                  "predictor.py", "backtest.py", "validation.py", "acquisition.py",
-                 "markets.py", "models.py", "evidence.py", "eligibility.py")
+                 "markets.py", "models.py", "evidence.py", "eligibility.py", "calibration.py")
     model_endpoints = ("generativelanguage.googleapis.com", "api.groq.com",
                        "api.openai.com", "api.anthropic.com")
     for fname in data_path:
@@ -275,6 +275,23 @@ def main() -> int:
         # The rule that stops a language model relabelling its own output as verified.
         check(evidence.is_usable(evidence.CONFLICTED) is False,
               "a conflicted value can never be used as model input")
+
+        # ---- calibration keeps probability and quality apart ----
+        import calibration
+        for cap in ("describe", "uncertainty", "entropy", "reliability_table",
+                    "calibration_verdict", "apply_temperature", "validate_temperature",
+                    "log_loss", "spec"):
+            check(callable(getattr(calibration, cap, None)),
+                  f"calibration exposes {cap}()")
+        # The headline rule of Phase 10, asserted on the real output shape.
+        _view = calibration.describe({"probabilities": {"home_win": 0.6, "draw": 0.25,
+                                                        "away_win": 0.15}})
+        check(not [k for k in _view if "confidence" in k],
+              "no calibration output key is called 'confidence'")
+        # A correction that has not been validated must be the identity.
+        _p = {"home_win": 0.6, "draw": 0.25, "away_win": 0.15}
+        check(calibration.apply_temperature(_p, 1.0) == _p,
+              "an unvalidated correction does not alter probabilities")
 
         # ---- the fairness rules live in one place ----
         import eligibility

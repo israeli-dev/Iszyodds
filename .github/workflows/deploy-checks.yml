@@ -40,6 +40,12 @@ jobs:
       - name: Market readiness and team fairness
         run: python tests/test_markets.py
 
+      # Calibration: probability, data quality, model uncertainty, disagreement and
+      # readiness are reported separately, and a correction is only applied where held-out
+      # testing shows it helps.
+      - name: Calibration and uncertainty separation
+        run: python tests/test_calibration.py
+
       # Team fairness: a paired feature is both-or-neither in both directions, missing is not
       # zero, and three matches are not fifteen. Asserted symmetrically, because the mirrored
       # case is the one that gets forgotten.
