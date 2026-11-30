@@ -1,22 +1,31 @@
-"""Deployment guard - runs in CI before the app is deployed.
+"""
+Deployment guard - runs in CI before the app is deployed.
+========================================================
 
-The failure this prevents
-------------------------
-Streamlit Cloud showed:
+THE FAILURE THIS PREVENTS
+-------------------------
+Streamlit Cloud once showed:
 
     File "/mount/src/iszyodds/app.py", line 39, in <module>
         from v3_logic import ... DataQualityError, data_confidence
     ImportError: cannot import name 'DataQualityError' from 'v3_logic'
 
 The import line was only where the error *surfaced*. The real cause was app.py (new) being
-deployed against an older v3_logic.py (stale checkout), so a name the app needs did not
-exist. Nothing in the repo caught that, because the modules were never imported together.
+deployed against an older v3_logic.py (stale checkout), so a name the app needed did not
+exist. Nothing in the repo caught it, because the modules were never imported together.
 
-These tests fail loudly instead:
+THE CHECKS NOW
+--------------
+1. every name the app imports from a local module actually exists;
+2. every third-party import is declared in requirements.txt;
+3. no language model sits in the data path - the v6 architecture rule;
+4. nothing hardcoded pretends to be a fixture (no demo matches, no seeded team ids);
+5. the modules import together and expose the interfaces the app relies on.
 
-1. every name app.py imports from the local modules must actually exist;
-2. every third-party import must be declared in requirements.txt;
-3. the app must survive being imported (catches syntax and module-level errors).
+Rule 3 is the inverse of the rule it replaces. In v5 the project deliberately removed
+API-Football and refused to let the key appear anywhere. v6 makes API-Football the primary
+provider again, so the guard now has to protect the OPPOSITE property: that the data path
+cannot quietly fall back to a model.
 
 Run:  python tests/test_deploy.py
 """
@@ -28,10 +37,23 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 # Modules that live IN THIS REPOSITORY. They are imported like third-party packages but are
-# not installed from PyPI, so the requirements check must skip them (v5.0.0 added sources.py
-# and consensus.py; listing them here is what keeps the dependency guard honest).
-LOCAL_MODULES = {"v3_logic", "data_fetcher_v4_3_2", "sources", "consensus"}
+# not installed from PyPI, so the requirements check must skip them.
+LOCAL_MODULES = {
+    "provider_apifootball", "canonical", "features", "predictor", "explain",
+    "pipeline", "backtest",
+}
+
+# Modules retired in v6.0.0. They still exist under legacy/ for reference, but a top-level
+# copy would mean the app could import one by accident.
+RETIRED_MODULES = ("v3_logic.py", "data_fetcher_v4_3_2.py", "sources.py", "consensus.py")
 FAILED: list[str] = []
+
+# The files that make up the shipping application. legacy/ is deliberately excluded: it is
+# a preserved reference and is never imported by anything the user runs.
+SHIPPING_FILES = (
+    "app.py", "provider_apifootball.py", "canonical.py", "features.py",
+    "predictor.py", "explain.py", "pipeline.py", "backtest.py",
+)
 
 
 def check(cond: bool, msg: str) -> None:
@@ -40,8 +62,18 @@ def check(cond: bool, msg: str) -> None:
         FAILED.append(msg)
 
 
+def imported_names(path: Path) -> dict[str, set[str]]:
+    """{module: {names imported}} for every local module imported by `path`."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    found: dict[str, set[str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module in LOCAL_MODULES:
+            found.setdefault(node.module, set()).update(a.name for a in node.names)
+    return found
+
+
 def defined_names(path: Path) -> set[str]:
-    """Top-level names a module defines (functions, classes, assignments)."""
+    """Every top-level name a module defines (functions, classes, assignments)."""
     tree = ast.parse(path.read_text(encoding="utf-8"))
     names: set[str] = set()
     for node in tree.body:
@@ -59,34 +91,29 @@ def defined_names(path: Path) -> set[str]:
     return names
 
 
-def imported_names(path: Path) -> dict[str, list[str]]:
-    """{local_module: [names imported from it]} for `from module import ...` statements."""
-    out: dict[str, list[str]] = {}
-    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-        if isinstance(node, ast.ImportFrom) and node.module in LOCAL_MODULES:
-            out.setdefault(node.module, []).extend(a.name for a in node.names)
-    return out
-
-
 def third_party_modules(path: Path) -> set[str]:
-    std = set(sys.stdlib_module_names)
+    """Top-level import names that are not local and not the standard library."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
     mods: set[str] = set()
-    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+    for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            mods.update(a.name.split(".")[0] for a in node.names)
+            for alias in node.names:
+                mods.add(alias.name.split(".")[0])
         elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
             mods.add(node.module.split(".")[0])
-    return {m for m in mods if m not in std and m not in LOCAL_MODULES}
+    stdlib = set(sys.stdlib_module_names)
+    return {m for m in mods if m not in stdlib and m not in LOCAL_MODULES and m != "__future__"}
 
 
 def declared_requirements() -> set[str]:
-    req = ROOT / "requirements.txt"
-    names = set()
-    for line in req.read_text(encoding="utf-8").splitlines():
+    """Package names from requirements.txt, normalised (lowercase, no version spec)."""
+    names: set[str] = set()
+    text = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+    for line in text.splitlines():
         line = line.split("#")[0].strip()
-        if line:
-            # "streamlit>=1.30" -> "streamlit"
-            names.add(line.replace(">=", "=").replace("==", "=").split("=")[0].strip().lower())
+        if not line:
+            continue
+        names.add(line.replace(">=", "=").replace("==", "=").split("=")[0].strip().lower())
     return names
 
 
@@ -94,67 +121,168 @@ def main() -> int:
     print("=== 1. app.py imports exist in the local modules ===")
     for module, names in imported_names(ROOT / "app.py").items():
         available = defined_names(ROOT / f"{module}.py")
-        for name in names:
+        for name in sorted(names):
             check(name in available,
                   f"{module}.{name} exists" if name in available
                   else f"{module}.{name} is imported by app.py but NOT defined -> ImportError")
 
     print("\n=== 2. every third-party import is in requirements.txt ===")
     declared = declared_requirements()
-    for fname in ("app.py", "v3_logic.py", "data_fetcher_v4_3_2.py", "sources.py", "consensus.py"):
+    for fname in SHIPPING_FILES:
         for mod in sorted(third_party_modules(ROOT / fname)):
             check(mod.lower() in declared,
                   f"{fname}: '{mod}' declared in requirements.txt"
                   if mod.lower() in declared
                   else f"{fname}: '{mod}' is imported but MISSING from requirements.txt")
 
-    print("\n=== 3. no football-website API key or client (v5.0.0) ===")
-    # The whole point of v5.0.0: the project runs on free open data plus multi-model recall.
-    # A stray API-Football key, header or base URL anywhere means the removal regressed.
-    api_football_markers = ("x-apisports-key", "api-sports.io", "API_FOOTBALL_KEY")
-    for fname in ("app.py", "v3_logic.py", "data_fetcher_v4_3_2.py", "sources.py", "consensus.py"):
+    print("\n=== 3. no language model in the data path (v6.0.0 architecture rule) ===")
+    # The modules that produce fixtures, features and probabilities must not be able to
+    # reach a model at all. This is checked against BEHAVIOUR - the endpoints a client
+    # would need - and not against prose, because a comment saying "no LLM here" should
+    # not be able to fail or pass the rule.
+    # Only the modules the ENGINE actually depends on. pipeline.py is excluded on purpose:
+    # it is the one place allowed to call explain.explain() once the numbers are final.
+    data_path = ("provider_apifootball.py", "canonical.py", "features.py",
+                 "predictor.py", "backtest.py")
+    model_endpoints = ("generativelanguage.googleapis.com", "api.groq.com",
+                       "api.openai.com", "api.anthropic.com")
+    for fname in data_path:
         text = (ROOT / fname).read_text(encoding="utf-8")
-        hits = [m for m in api_football_markers if m in text]
+        hits = [e for e in model_endpoints if e in text]
         check(not hits,
-              f"{fname}: no API-Football key/client"
-              if not hits else f"{fname}: still references API-Football {hits}")
+              f"{fname}: no model endpoint in the data path"
+              if not hits else f"{fname}: a model endpoint has entered the data path {hits}")
 
-    print("\n=== 3b. no local-model path (v5.2.0) ===")
-    # Ollama was removed because on a hosted app localhost is the SERVER, not the user's
-    # machine - the probe could only ever fail. A stray localhost call would reintroduce a
-    # guaranteed failure (and a hang) on every page load.
-    ollama_markers = ("localhost:11434", "127.0.0.1:11434", "ollama run", "try_ollama")
-    for fname in ("app.py", "v3_logic.py", "data_fetcher_v4_3_2.py", "sources.py", "consensus.py"):
-        text = (ROOT / fname).read_text(encoding="utf-8")
-        hits = [m for m in ollama_markers if m in text]
+    # None of them may import the explanation module either - if they could, a model could
+    # be asked for a fixture in code that is supposed to be arithmetic.
+    for fname in ("provider_apifootball.py", "canonical.py", "features.py",
+                  "predictor.py", "backtest.py"):
+        engine_imports = set()
+        for node in ast.walk(ast.parse((ROOT / fname).read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                engine_imports.update(a.name for a in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                engine_imports.add(node.module)
+        check("explain" not in engine_imports,
+              f"{fname}: does not import the model layer"
+              if "explain" not in engine_imports
+              else f"{fname}: imports the model layer - data could come from a model")
+
+    # pipeline.py is allowed to CALL explain.explain() after the numbers are final. What it
+    # must never do is build a model request itself.
+    pipeline_text = (ROOT / "pipeline.py").read_text(encoding="utf-8")
+    check("explain.explain(" in pipeline_text,
+          "pipeline.py delegates explanation to explain.explain()")
+    check("requests." not in pipeline_text,
+          "pipeline.py makes no HTTP calls of its own"
+          if "requests." not in pipeline_text
+          else "pipeline.py has its own HTTP client - transport belongs in the provider")
+
+    # explain.py is the ONE place a model is allowed, and it must be importable on its own.
+    explain_src = (ROOT / "explain.py").read_text(encoding="utf-8")
+    check("generativelanguage.googleapis.com" in explain_src,
+          "explain.py is where the model lives")
+    check("def validate_explanation" in explain_src,
+          "explain.py validates model output before display")
+
+    print("\n=== 3b. the app cannot import a model into its data path ===")
+    app_tree = ast.parse((ROOT / "app.py").read_text(encoding="utf-8"))
+    app_imports = set()
+    for node in ast.walk(app_tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            app_imports.add(node.module)
+        elif isinstance(node, ast.Import):
+            for a in node.names:
+                app_imports.add(a.name)
+    check("explain" in app_imports, "app.py imports the explanation module")
+    for banned in ("v3_logic", "data_fetcher_v4_3_2", "consensus", "sources"):
+        check(banned not in app_imports,
+              f"app.py no longer imports the retired module '{banned}'"
+              if banned not in app_imports
+              else f"app.py still imports the retired module '{banned}'")
+
+    print("\n=== 4. nothing hardcoded stands in for real data ===")
+    # The user's core complaint: a guess must never be shown as a pick. These are the
+    # specific constructs that used to produce one.
+    banned = {
+        "DEMO_MATCHES": "demo fixtures",
+        "synthetic_games": "synthetic fixtures",
+        "POPULAR_LEAGUES": "hardcoded league list",
+        "DEFAULT_ELO": "invented starting rating",
+    }
+    for fname in SHIPPING_FILES + ("sources.py",):
+        path = ROOT / fname
+        if not path.exists():
+            continue
+        text = path.read_text(encoding="utf-8")
+        hits = [label for token, label in banned.items() if token in text]
         check(not hits,
-              f"{fname}: no local-model (Ollama) path"
-              if not hits else f"{fname}: still references the local model {hits}")
+              f"{fname}: no {', '.join(hits) or 'hardcoded fixtures'}"
+              if not hits else f"{fname}: still contains {hits}")
 
-    print("\n=== 4. modules import cleanly together ===")
+    # A seeded team-id table is the same offence in a different shape: it lets a name map
+    # to an id nobody verified. Provider search is the only legitimate source now.
+    provider_src = (ROOT / "provider_apifootball.py").read_text(encoding="utf-8")
+    check("def search_team" in provider_src,
+          "team ids come from provider.search_team(), not a table in the source")
+
+    print("\n=== 4b. the retired v5 modules are gone from the import path ===")
+    for fname in RETIRED_MODULES:
+        check(not (ROOT / fname).exists(),
+              f"{fname} removed from the root (kept under legacy/ only)"
+              if not (ROOT / fname).exists()
+              else f"{fname} still at the root - the app could import the old engine")
+    for name in ("prediction_engine_v4_legacy.py", "data_fetcher_v5_llm_legacy.py",
+                 "consensus_v5_legacy.py", "sources_v5_open_data_legacy.py"):
+        check((ROOT / "legacy" / name).exists(), f"legacy/{name} preserved")
+
+    print("\n=== 5. the modules import cleanly together ===")
     sys.path.insert(0, str(ROOT))
     try:
-        import v3_logic  # noqa: F401
-        import data_fetcher_v4_3_2  # noqa: F401
-        import sources  # noqa: F401
-        import consensus  # noqa: F401
-        check(hasattr(v3_logic, "MODEL_VERSION"), f"v3_logic imports (version {v3_logic.MODEL_VERSION})")
-        check(hasattr(v3_logic, "data_confidence"), "v3_logic exposes data_confidence()")
-        check(hasattr(v3_logic, "DataQualityError"), "v3_logic exposes DataQualityError")
-        check(callable(getattr(sources, "fetch_fixtures_date", None)), "sources exposes fetch_fixtures_date()")
-        check(callable(getattr(sources, "result_anchor", None)), "sources exposes result_anchor()")
-        check(callable(getattr(consensus, "merge_sources", None)), "consensus exposes merge_sources()")
-        check(data_fetcher_v4_3_2.VERIFIED_SOURCES.keys() == {"football-data", "thesportsdb"},
-              "VERIFIED_SOURCES lists the two free open-data providers")
-        # The trust ladder must map each label to its OWN level - no two rungs collapsing
-        # into one word, which would let a disputed pick read like a checked one.
-        ladder = [v3_logic.data_confidence([{"source": s}]) for s in
-                  ("consensus-verified", "consensus-checked", "consensus-single",
-                   "consensus-disputed")]
-        check(len(set(ladder)) == 4, f"data_confidence() reports 4 distinct levels {ladder}")
-        check(ladder[-1] == "disputed", f"the disputed rung is its own word ({ladder[-1]})")
+        import backtest  # noqa: F401
+        import canonical  # noqa: F401
+        import explain  # noqa: F401
+        import features  # noqa: F401
+        import pipeline  # noqa: F401
+        import predictor  # noqa: F401
+        import provider_apifootball  # noqa: F401
+
+        check(predictor.MODEL_VERSION.startswith("v6"),
+              f"predictor reports its version ({predictor.MODEL_VERSION})")
+        check(tuple(features.SUPPORTED_WINDOWS) == (5, 6, 10, 15),
+              f"feature windows are the four specified ({features.SUPPORTED_WINDOWS})")
+        check(callable(provider_apifootball.fixtures_by_date), "provider exposes fixtures_by_date()")
+        check(callable(provider_apifootball.fixture_statistics), "provider exposes fixture_statistics()")
+        check(callable(pipeline.sync_day), "pipeline exposes sync_day()")
+        check(callable(pipeline.predict_fixture), "pipeline exposes predict_fixture()")
+        check(callable(backtest.run), "backtest exposes run()")
+        check(callable(explain.explain), "explain exposes explain()")
+        check(callable(canonical.store_fixtures), "canonical exposes store_fixtures()")
+
+        # The markets the spec requires must all be produced by the engine.
+        from predictor import MARKETS
+        required = {"home_win", "draw", "away_win", "over_1.5", "over_2.5", "over_3.5",
+                    "btts_yes", "double_chance_1x", "double_chance_12", "double_chance_x2"}
+        missing = required - set(MARKETS)
+        check(not missing, f"all required markets are defined{'' if not missing else f' - missing {missing}'}")
+
+        # The engine must refuse rather than guess. This is the acceptance rule, in code.
+        refusal = predictor.predict({}, window=5)
+        check(refusal.get("available") is False,
+              f"empty input is refused, not predicted ({refusal.get('reason')})")
+
     except Exception as exc:  # pragma: no cover - reported as a failure below
         check(False, f"importing the modules raised {type(exc).__name__}: {exc}")
+
+    print("\n=== 6. the legacy engine is preserved for comparison ===")
+    for fname in ("prediction_engine_v4_legacy.py", "data_fetcher_v5_llm_legacy.py",
+                  "consensus_v5_legacy.py"):
+        check((ROOT / "legacy" / fname).exists(), f"legacy/{fname} kept")
+    # ...but never imported by anything that ships.
+    for fname in SHIPPING_FILES:
+        text = (ROOT / fname).read_text(encoding="utf-8")
+        check("legacy." not in text and "from legacy" not in text,
+              f"{fname}: does not import the legacy engine")
 
     print()
     if FAILED:

@@ -2,3 +2,9 @@
 __pycache__/
 *.csv
 team_ids.json
+
+# v6.0.0: the local fixture/statistics store. It is a cache that rebuilds itself from the
+# provider, so it must never be committed - it would bloat the repo and could go stale.
+iszyodds.db
+iszyodds.db-journal
+iszyodds.db-wal

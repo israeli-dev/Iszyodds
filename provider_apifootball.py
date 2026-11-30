@@ -1,0 +1,467 @@
+"""
+provider_apifootball.py - API-Football (API-SPORTS v3) client.
+==============================================================
+
+WHY THIS FILE EXISTS
+--------------------
+v5.x asked language models to *remember* football results. That produced the failure the
+user saw: two models honestly said "I do not know Espanyol's recent games", and the match
+was refused - even though the other team had real data.
+
+This file goes back to recorded facts. A provider either has the fixture and its
+statistics, or it does not; nothing here invents a value. An LLM is never consulted.
+
+WHAT IT RETURNS
+---------------
+Every function returns plain dicts shaped for `canonical.py`. Nothing is interpreted here:
+no predictions, no averaging, no guesses. If the provider omits a field, the field is
+absent or `None` - it is never filled in.
+
+QUOTA DISCIPLINE (Phase 6)
+--------------------------
+The free plan allows 100 requests/day, so this client is deliberately conservative:
+  * every response is cached by URL for CACHE_TTL (fixtures change, past matches do not);
+  * a 429 is retried with exponential backoff, then reported honestly;
+  * the daily request count is tracked so the UI can show what is left;
+  * a failed request returns (None, reason) and NEVER a fabricated payload.
+
+DOCUMENTATION
+-------------
+    https://www.api-football.com/documentation-v3
+Endpoints used here: /status, /fixtures, /fixtures/statistics, /teams, /fixtures/headtohead,
+                     /injuries, /fixtures/lineups
+"""
+
+from __future__ import annotations
+
+import os
+import pathlib
+import re
+import time
+from datetime import date, datetime, timedelta, timezone
+
+import requests
+
+# ---------- configuration ----------
+API_BASE = "https://v3.football.api-sports.io"
+API_TIMEOUT = 20                      # seconds per request
+
+_FAILURES: dict = {}      # cache_key -> (timestamp, reason) for recent hard failures
+CACHE_TTL_FIXTURES = 300              # fixtures/results change; 5 min is plenty
+CACHE_TTL_STATIC = 24 * 60 * 60       # teams, past statistics: effectively permanent
+MAX_RETRIES = 2
+
+# When the network itself is down, retrying on every UI rerun would stall the page for the
+# full backoff each time (measured: ~6.3s). Remember the failure briefly instead, so one
+# dead request does not become a dead app.
+FAILURE_TTL = 60                       # 3 attempts total
+BACKOFF_SECONDS = 2.0                 # doubled each retry: 2s, 4s
+
+# In-process cache: url -> (stored_at, payload). Deliberately simple - the durable store in
+# canonical.py is what survives a restart.
+_CACHE: dict[str, tuple[float, object]] = {}
+
+# Daily quota accounting. API-Football reports the real numbers in every response header,
+# so these are overwritten with the truth whenever a request succeeds.
+_QUOTA = {"requests_today": 0, "limit_day": None, "last_reset": None}
+
+
+def api_key():
+    """Read the key from Streamlit secrets, then env, then secrets.toml text.
+
+    Never commit a key. A key in git is a published key.
+    """
+    key = None
+    try:
+        import streamlit as st
+        key = st.secrets.get("API_FOOTBALL_KEY")
+    except Exception:
+        pass
+    key = key or os.getenv("API_FOOTBALL_KEY")
+    if not key:
+        try:
+            p = pathlib.Path(".streamlit/secrets.toml")
+            if p.exists():
+                m = re.search(r'API_FOOTBALL_KEY\s*=\s*"([^"]+)"', p.read_text())
+                if m:
+                    key = m.group(1)
+        except Exception:
+            pass
+    return (key or "").strip() or None
+
+
+def quota_status():
+    """What the client knows about the daily budget (shown in the UI, never guessed)."""
+    return dict(_QUOTA)
+
+
+def _headers():
+    key = api_key()
+    if not key:
+        return None
+    return {"x-apisports-key": key}
+
+
+def _get(path, params=None, ttl=CACHE_TTL_FIXTURES):
+    """GET one endpoint. Returns (payload, reason).
+
+    `payload` is the parsed JSON when the call succeeded, else None with `reason` saying
+    exactly what happened - including when the cause is a missing key or an exhausted
+    daily quota. Callers must treat None as "no data" and MUST NOT substitute a value.
+    """
+    headers = _headers()
+    if not headers:
+        return None, "API_FOOTBALL_KEY is not configured (add it to secrets or the environment)"
+
+    url = f"{API_BASE}{path}"
+    cache_key = url + "?" + "&".join(f"{k}={params[k]}" for k in sorted(params or {}))
+    hit = _CACHE.get(cache_key)
+    if hit and (time.time() - hit[0]) < ttl:
+        return hit[1], ""
+
+    # Recent total failure for this exact URL? Fail fast with the same reason.
+    recent_fail = _FAILURES.get(cache_key)
+    if recent_fail and (time.time() - recent_fail[0]) < FAILURE_TTL:
+        return None, recent_fail[1]
+
+    last_reason = ""
+    for attempt in range(MAX_RETRIES + 1):
+        try:
+            r = requests.get(url, headers=headers, params=params or {}, timeout=API_TIMEOUT)
+        except Exception as e:
+            last_reason = f"network error: {e}"
+        else:
+            _read_quota_headers(r)
+            if r.status_code == 200:
+                try:
+                    data = r.json()
+                except Exception as e:
+                    return None, f"invalid JSON from provider: {e}"
+                # API-Football signals many errors with HTTP 200 plus an `errors` object.
+                errors = data.get("errors")
+                if errors and (isinstance(errors, dict) and any(errors.values())
+                               or isinstance(errors, list) and errors):
+                    return None, f"provider rejected the request: {errors}"
+                _QUOTA["requests_today"] += 1
+                _CACHE[cache_key] = (time.time(), data)
+                return data, ""
+            if r.status_code in (401, 403):
+                return None, f"key rejected by the provider (HTTP {r.status_code})"
+            if r.status_code == 429:
+                last_reason = "daily request quota exhausted (HTTP 429)"
+                break            # retrying cannot help until the quota resets
+            if r.status_code >= 500:
+                last_reason = f"provider error (HTTP {r.status_code})"
+            else:
+                last_reason = f"unexpected provider response (HTTP {r.status_code})"
+
+        if attempt < MAX_RETRIES:
+            time.sleep(BACKOFF_SECONDS * (2 ** attempt))
+
+    _FAILURES[cache_key] = (time.time(), last_reason)
+    return None, last_reason
+
+
+def _read_quota_headers(response):
+    """Copy the provider's real quota numbers into _QUOTA (headers are authoritative)."""
+    remaining = response.headers.get("x-ratelimit-requests-remaining")
+    limit = response.headers.get("x-ratelimit-requests-limit")
+    if limit and limit.isdigit():
+        _QUOTA["limit_day"] = int(limit)
+    if remaining and remaining.isdigit() and _QUOTA["limit_day"]:
+        _QUOTA["requests_today"] = _QUOTA["limit_day"] - int(remaining)
+
+
+# ---------- A. status / connectivity ----------
+
+def status():
+    """Cheap connectivity + account check. Returns (info, reason)."""
+    data, reason = _get("/status", ttl=60)
+    if data is None:
+        return None, reason
+    resp = (data.get("response") or {})
+    sub = resp.get("subscription") or {}
+    return {
+        "account": (resp.get("account") or {}).get("firstname", ""),
+        "plan": (resp.get("subscription") or {}).get("plan", ""),
+        "active": bool(sub.get("active")),
+        "requests_today": resp.get("requests", {}).get("current"),
+        "limit_day": resp.get("requests", {}).get("limit_day"),
+    }, ""
+
+
+# ---------- B. fixtures ----------
+
+def fixtures_by_date(date_str, league_ids=None, season=None, timezone_name="Africa/Lagos"):
+    """All fixtures on one calendar date. Returns (fixtures, reason).
+
+    `date_str` is a plain YYYY-MM-DD interpreted in `timezone_name`, because a Lagos user
+    asking for "today" means today in Lagos, not UTC.
+    """
+    params = {"date": date_str, "timezone": timezone_name}
+    if league_ids:
+        params["league"] = ",".join(str(i) for i in league_ids)
+    if season:
+        params["season"] = season
+    data, reason = _get("/fixtures", params)
+    if data is None:
+        return None, reason
+    return [map_fixture(f) for f in (data.get("response") or [])], ""
+
+
+def fixtures_by_id(fixture_id):
+    """One fixture by provider id. Returns (fixture, reason)."""
+    data, reason = _get("/fixtures", {"id": fixture_id})
+    if data is None:
+        return None, reason
+    rows = data.get("response") or []
+    return (map_fixture(rows[0]), "") if rows else (None, "fixture not found")
+
+
+def team_fixtures(team_id, last=None, season=None, before=None, league_id=None):
+    """A team's fixtures, newest first, optionally cut at `before` (anti-leakage).
+
+    `before` is applied twice on purpose: as a provider parameter AND as a local filter,
+    because a provider that ignores an unknown parameter would silently leak future data
+    into a backtest.
+    """
+    params = {"team": team_id}
+    if season:
+        params["season"] = season
+    if league_id:
+        params["league"] = league_id
+    if last:
+        params["last"] = last
+    elif before:
+        params["to"] = str(before)[:10]
+    data, reason = _get("/fixtures", params, ttl=CACHE_TTL_FIXTURES)
+    if data is None:
+        return None, reason
+    out = [map_fixture(f) for f in (data.get("response") or [])]
+    if before:
+        cutoff = str(before)[:10]
+        out = [f for f in out if (f.get("kickoff_utc") or "")[:10] < cutoff]
+    out.sort(key=lambda f: f.get("kickoff_utc") or "", reverse=True)
+    return out, ""
+
+
+def head_to_head(team_a, team_b, last=10):
+    """Previous meetings between two teams. Returns (fixtures, reason)."""
+    data, reason = _get("/fixtures/headtohead", {"h2h": f"{team_a}-{team_b}", "last": last})
+    if data is None:
+        return None, reason
+    return [map_fixture(f) for f in (data.get("response") or [])], ""
+
+
+# ---------- C. match statistics ----------
+
+STAT_KEYS = {
+    "Total Shots": "shots_total",
+    "Shots on Goal": "shots_on_target",
+    "Shots off Goal": "shots_off_target",
+    "Shots insidebox": "shots_inside_box",
+    "Shots outsidebox": "shots_outside_box",
+    "Blocked Shots": "shots_blocked",
+    "Ball Possession": "possession",
+    "Corner Kicks": "corners",
+    "Fouls": "fouls",
+    "Offsides": "offsides",
+    "Yellow Cards": "yellow_cards",
+    "Red Cards": "red_cards",
+    "Goalkeeper Saves": "saves",
+    "Total passes": "passes_total",
+    "Passes accurate": "passes_accurate",
+}
+
+
+def _num(value):
+    """Parse a provider statistic into a number, or None.
+
+    A genuine 0 stays 0. Anything unparseable becomes None - never 0, because "we do not
+    know" and "they had none" are completely different inputs to a model.
+    """
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    s = str(value).strip().replace("%", "")
+    if not s or s.lower() in ("null", "none", "-"):
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def fixture_statistics(fixture_id):
+    """Per-team statistics for one completed match. Returns (dict, reason).
+
+    Shape: {"home": {shots_total: 12, ...}, "away": {...}}
+    Fields the provider does not supply are simply absent from the inner dicts.
+    """
+    data, reason = _get("/fixtures/statistics", {"fixture": fixture_id}, ttl=CACHE_TTL_STATIC)
+    if data is None:
+        return None, reason
+    rows = data.get("response") or []
+    if not rows:
+        return None, "no statistics published for this fixture"
+    out = {"home": {}, "away": {}}
+    for row in rows:
+        side = "home" if row.get("team", {}).get("id") else "away"
+        # The provider does not label sides directly; order is home then away, so fall back
+        # to position when the id cannot be matched (handled by the caller's fixture record).
+        for stat in row.get("statistics") or []:
+            field = STAT_KEYS.get(stat.get("type"))
+            if field:
+                out[side][field] = _num(stat.get("value"))
+    if not out["home"] and len(rows) == 2:
+        # Positional fallback: first block is the home team, second is the away team.
+        for side, row in zip(("home", "away"), rows):
+            for stat in row.get("statistics") or []:
+                field = STAT_KEYS.get(stat.get("type"))
+                if field:
+                    out[side][field] = _num(stat.get("value"))
+    return out, ""
+
+
+# ---------- D. teams ----------
+
+def search_team(name):
+    """Resolve a team name to provider ids. Returns (candidates, reason).
+
+    Candidates, plural, on purpose: "United" matches several clubs and guessing would put
+    the wrong team's statistics on a fixture.
+    """
+    data, reason = _get("/teams", {"search": name}, ttl=CACHE_TTL_STATIC)
+    if data is None:
+        return None, reason
+    out = []
+    for row in data.get("response") or []:
+        team, venue = row.get("team") or {}, row.get("venue") or {}
+        out.append({
+            "id": team.get("id"),
+            "name": team.get("name"),
+            "country": team.get("country"),
+            "logo": team.get("logo"),
+            "venue": venue.get("name"),
+        })
+    return out, ""
+
+
+# ---------- E. squads / availability ----------
+
+def injuries(fixture_id=None, team_id=None, date_str=None):
+    """Injuries and suspensions. Returns (rows, reason). Empty list is a valid answer."""
+    params = {}
+    if fixture_id:
+        params["fixture"] = fixture_id
+    if team_id:
+        params["team"] = team_id
+    if date_str:
+        params["date"] = date_str
+    if not params:
+        return [], "no filter given"
+    data, reason = _get("/injuries", params, ttl=CACHE_TTL_FIXTURES)
+    if data is None:
+        return None, reason
+    out = []
+    for row in data.get("response") or []:
+        player, team = row.get("player") or {}, row.get("team") or {}
+        out.append({
+            "player": player.get("name"),
+            "team_id": team.get("id"),
+            "type": player.get("type"),
+            "reason": player.get("reason"),
+        })
+    return out, ""
+
+
+def lineups(fixture_id):
+    """Confirmed lineups and formations, when the provider has published them."""
+    data, reason = _get("/fixtures/lineups", {"fixture": fixture_id}, ttl=CACHE_TTL_FIXTURES)
+    if data is None:
+        return None, reason
+    out = []
+    for row in data.get("response") or []:
+        out.append({
+            "team_id": (row.get("team") or {}).get("id"),
+            "formation": row.get("formation"),
+            "coach": (row.get("coach") or {}).get("name"),
+            "start_xi": [p.get("player", {}).get("name") for p in (row.get("startXI") or [])],
+        })
+    return out, ""
+
+
+# ---------- mapping ----------
+
+# Provider status codes -> our canonical vocabulary. Anything unknown keeps its raw code,
+# so a new provider status can never be silently treated as "scheduled".
+_STATUS_MAP = {
+    "NS": "scheduled",
+    "TBD": "scheduled",
+    "1H": "live", "HT": "live", "2H": "live", "ET": "live", "BT": "live",
+    "P": "live", "LIVE": "live",
+    "FT": "finished", "AET": "finished", "PEN": "finished",
+    "PST": "postponed", "CANC": "cancelled", "ABD": "abandoned",
+    "AWD": "awarded", "WO": "walkover", "SUSP": "suspended", "INT": "interrupted",
+}
+
+
+def map_status(short_status):
+    """Translate a provider status into the canonical vocabulary."""
+    return _STATUS_MAP.get((short_status or "").upper(), (short_status or "unknown").lower())
+
+
+def _iso_utc(value):
+    """Normalise the provider's ISO timestamp to a UTC ISO string (never local, never naive)."""
+    if not value:
+        return None
+    s = str(value).strip()
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat()
+    except Exception:
+        return None
+
+
+def map_fixture(row):
+    """Turn one provider fixture into the flat structure canonical.py expects."""
+    fixture = row.get("fixture") or {}
+    league = row.get("league") or {}
+    teams = row.get("teams") or {}
+    goals = row.get("goals") or {}
+    score = row.get("score") or {}
+    home, away = teams.get("home") or {}, teams.get("away") or {}
+
+    status = fixture.get("status") or {}
+    short = status.get("short")
+    elapsed = status.get("elapsed")
+
+    ht = (score.get("halftime") or {})
+    return {
+        "provider": "api-football",
+        "provider_fixture_id": fixture.get("id"),
+        "league_id": league.get("id"),
+        "league_name": league.get("name"),
+        "league_country": league.get("country"),
+        "league_round": league.get("round"),
+        "season": league.get("season"),
+        "home_team_id": home.get("id"),
+        "home_team": home.get("name"),
+        "away_team_id": away.get("id"),
+        "away_team": away.get("name"),
+        "kickoff_utc": _iso_utc(fixture.get("date")),
+        "status_short": short,
+        "status": map_status(short),
+        "elapsed": elapsed,
+        "venue": (fixture.get("venue") or {}).get("name"),
+        "home_goals": goals.get("home"),
+        "away_goals": goals.get("away"),
+        "home_goals_ht": ht.get("home"),
+        "away_goals_ht": ht.get("away"),
+        "finished": map_status(short) == "finished",
+    }

@@ -1,0 +1,395 @@
+"""
+canonical.py - the single source of truth for fixtures.
+=======================================================
+
+WHY THIS FILE EXISTS
+--------------------
+Every bug in a prediction app traces back to "which match was this number about?". If two
+sources describe the same fixture slightly differently, statistics can end up attached to
+the wrong game, or home and away get swapped, and nothing downstream can detect it.
+
+So the app gains ONE canonical record per fixture, keyed by the provider's own fixture id,
+stored in SQLite. Everything else - form, features, predictions - reads from here.
+
+THE RULES THIS MODULE ENFORCES (Phase 3)
+----------------------------------------
+1. `provider_fixture_id` is the primary external identity. Names are never the key.
+2. UNIQUE(provider, provider_fixture_id) makes a duplicate physically impossible.
+3. Upserts are idempotent: syncing twice changes nothing the second time.
+4. Kickoff is stored in UTC and converted only for display.
+5. A knockout of contradictory data is refused rather than silently overwritten: if the
+   provider sends a different home team for an existing id, the record is flagged, not
+   replaced.
+6. Kickoff changes are versioned in `fixture_changes`, so a rescheduled match keeps its
+   history.
+7. Status is canonical ("scheduled" / "live" / "finished" / "postponed" / ...), so stale
+   fixtures cannot masquerade as upcoming.
+"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+
+DB_PATH = pathlib.Path("iszyodds.db")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS fixtures (
+    provider              TEXT    NOT NULL,
+    provider_fixture_id   TEXT    NOT NULL,
+    league_id             INTEGER,
+    league_name           TEXT,
+    league_country        TEXT,
+    league_round          TEXT,
+    season                INTEGER,
+    home_team_id          INTEGER,
+    home_team             TEXT,
+    away_team_id          INTEGER,
+    away_team             TEXT,
+    kickoff_utc           TEXT,
+    status                TEXT,
+    status_short          TEXT,
+    elapsed               INTEGER,
+    venue                 TEXT,
+    home_goals            INTEGER,
+    away_goals            INTEGER,
+    home_goals_ht         INTEGER,
+    away_goals_ht         INTEGER,
+    suspended             INTEGER NOT NULL DEFAULT 0,
+    conflict_note         TEXT,
+    first_seen            TEXT,
+    last_synced           TEXT,
+    PRIMARY KEY (provider, provider_fixture_id)
+);
+
+-- Every kickoff/status change is appended here, so "the match moved" is recoverable.
+CREATE TABLE IF NOT EXISTS fixture_changes (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider            TEXT,
+    provider_fixture_id TEXT,
+    field               TEXT,
+    old_value           TEXT,
+    new_value           TEXT,
+    observed_at         TEXT
+);
+
+-- Raw per-match statistics. One row per fixture per side; the values are whatever the
+-- provider published. NULL means "not published", never "zero".
+CREATE TABLE IF NOT EXISTS match_stats (
+    provider            TEXT,
+    provider_fixture_id TEXT,
+    side                TEXT,          -- 'home' | 'away'
+    shots_total         REAL,
+    shots_on_target     REAL,
+    shots_off_target    REAL,
+    shots_inside_box    REAL,
+    shots_outside_box   REAL,
+    shots_blocked       REAL,
+    possession          REAL,
+    corners             REAL,
+    fouls               REAL,
+    offsides            REAL,
+    yellow_cards        REAL,
+    red_cards           REAL,
+    saves               REAL,
+    passes_total        REAL,
+    passes_accurate     REAL,
+    fetched_at          TEXT,
+    PRIMARY KEY (provider, provider_fixture_id, side)
+);
+
+-- A statistics request that came back empty (old match, provider gap). Remembered so the
+-- same request is never spent twice: on a 100-request/day plan that is the difference
+-- between filling history and running out trying.
+CREATE TABLE IF NOT EXISTS stats_attempts (
+    provider            TEXT,
+    provider_fixture_id TEXT,
+    attempted_at        TEXT,
+    outcome             TEXT,
+    PRIMARY KEY (provider, provider_fixture_id)
+);
+
+CREATE TABLE IF NOT EXISTS sync_log (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at  TEXT,
+    finished_at TEXT,
+    kind        TEXT,
+    requested   INTEGER,
+    stored      INTEGER,
+    ok          INTEGER,
+    note        TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_fixtures_kickoff ON fixtures(kickoff_utc);
+CREATE INDEX IF NOT EXISTS idx_fixtures_status  ON fixtures(status);
+CREATE INDEX IF NOT EXISTS idx_fixtures_leagues ON fixtures(league_id, season);
+"""
+
+# Columns copied from a provider row into the fixtures table. Keeping this list explicit
+# means a new provider field cannot leak into the database by accident.
+FIXTURE_COLUMNS = (
+    "provider", "provider_fixture_id", "league_id", "league_name", "league_country",
+    "league_round", "season", "home_team_id", "home_team", "away_team_id", "away_team",
+    "kickoff_utc", "status", "status_short", "elapsed", "venue",
+    "home_goals", "away_goals", "home_goals_ht", "away_goals_ht",
+)
+
+STAT_COLUMNS = (
+    "shots_total", "shots_on_target", "shots_off_target", "shots_inside_box",
+    "shots_outside_box", "shots_blocked", "possession", "corners", "fouls", "offsides",
+    "yellow_cards", "red_cards", "saves", "passes_total", "passes_accurate",
+)
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+@contextmanager
+def connect(db_path=None):
+    """Open the database, creating the schema on first use."""
+    path = pathlib.Path(db_path or DB_PATH)
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.executescript(SCHEMA)
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# ---------- writes ----------
+
+def upsert_fixture(conn, fixture):
+    """Store one provider fixture idempotently. Returns "inserted" | "updated" | "unchanged" | "conflict".
+
+    The contradiction check is the important part: if a stored fixture already names a
+    different home or away team for the same provider id, one of the two records is wrong
+    and we must not guess which. The row is flagged and left alone.
+    """
+    fid = str(fixture.get("provider_fixture_id"))
+    existing = conn.execute(
+        "SELECT * FROM fixtures WHERE provider=? AND provider_fixture_id=?",
+        (fixture.get("provider"), fid),
+    ).fetchone()
+
+    values = {k: fixture.get(k) for k in FIXTURE_COLUMNS}
+
+    if existing is None:
+        cols = ", ".join(FIXTURE_COLUMNS + ("first_seen", "last_synced"))
+        marks = ", ".join(["?"] * (len(FIXTURE_COLUMNS) + 2))
+        conn.execute(
+            f"INSERT INTO fixtures ({cols}) VALUES ({marks})",
+            [values[k] for k in FIXTURE_COLUMNS] + [utc_now(), utc_now()],
+        )
+        return "inserted"
+
+    # ---- contradiction guard ----
+    for key in ("home_team_id", "away_team_id"):
+        old, new = existing[key], values[key]
+        if old is not None and new is not None and old != new:
+            note = (f"provider sent {key}={new} but the stored fixture has {old} "
+                    f"- record flagged, not overwritten")
+            conn.execute(
+                "UPDATE fixtures SET suspended=1, conflict_note=? "
+                "WHERE provider=? AND provider_fixture_id=?",
+                (note, fixture.get("provider"), fid),
+            )
+            return "conflict"
+
+    # ---- change history for anything a user would notice ----
+    changed = False
+    for key in ("kickoff_utc", "status", "home_goals", "away_goals", "venue"):
+        old, new = existing[key], values[key]
+        if new is not None and old != new:
+            conn.execute(
+                "INSERT INTO fixture_changes "
+                "(provider, provider_fixture_id, field, old_value, new_value, observed_at) "
+                "VALUES (?,?,?,?,?,?)",
+                (fixture.get("provider"), fid, key, str(old), str(new), utc_now()),
+            )
+            changed = True
+
+    conn.execute(
+        "UPDATE fixtures SET "
+        + ", ".join(f"{k}=?" for k in FIXTURE_COLUMNS if k not in ("provider", "provider_fixture_id"))
+        + ", last_synced=? WHERE provider=? AND provider_fixture_id=?",
+        [values[k] for k in FIXTURE_COLUMNS if k not in ("provider", "provider_fixture_id")]
+        + [utc_now(), fixture.get("provider"), fid],
+    )
+    return "updated" if changed else "unchanged"
+
+
+def store_fixtures(fixtures, kind="fixtures", db_path=None):
+    """Store many fixtures in one transaction. Returns a per-outcome count."""
+    counts = {"inserted": 0, "updated": 0, "unchanged": 0, "conflict": 0}
+    with connect(db_path) as conn:
+        for fixture in fixtures:
+            if not fixture.get("provider_fixture_id"):
+                continue                      # no id -> not storable, and not guessable
+            counts[upsert_fixture(conn, fixture)] += 1
+        conn.execute(
+            "INSERT INTO sync_log (started_at, finished_at, kind, requested, stored, ok, note) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (utc_now(), utc_now(), kind, len(fixtures), counts["inserted"] + counts["updated"],
+             1, json.dumps(counts)),
+        )
+    return counts
+
+
+def store_statistics(fixture_id, stats_by_side, provider="api-football", db_path=None):
+    """Store per-match statistics for one fixture (idempotent)."""
+    if not stats_by_side:
+        return 0
+    stored = 0
+    with connect(db_path) as conn:
+        for side in ("home", "away"):
+            row = stats_by_side.get(side) or {}
+            if not row:
+                continue
+            cols = ["provider", "provider_fixture_id", "side"] + list(STAT_COLUMNS) + ["fetched_at"]
+            marks = ", ".join(["?"] * len(cols))
+            conn.execute(
+                f"INSERT OR REPLACE INTO match_stats ({', '.join(cols)}) VALUES ({marks})",
+                [provider, str(fixture_id), side] + [row.get(c) for c in STAT_COLUMNS] + [utc_now()],
+            )
+            stored += 1
+    return stored
+
+
+# ---------- reads ----------
+
+def get_fixture(provider_fixture_id, provider="api-football", db_path=None):
+    with connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM fixtures WHERE provider=? AND provider_fixture_id=?",
+            (provider, str(provider_fixture_id)),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def fixtures_on(date_str, status=None, db_path=None):
+    """Fixtures whose UTC kickoff falls on `date_str` (a UTC calendar date).
+
+    Note the caller's timezone responsibility: the display layer converts to Lagos time.
+    """
+    with connect(db_path) as conn:
+        sql = "SELECT * FROM fixtures WHERE substr(kickoff_utc,1,10)=?"
+        params = [date_str]
+        if status:
+            sql += " AND status=?"
+            params.append(status)
+        rows = conn.execute(sql + " ORDER BY kickoff_utc", params).fetchall()
+        return [dict(r) for r in rows]
+
+
+def team_recent(team_id, before, limit=15, venue=None, league_id=None, exclude_fixture=None,
+                db_path=None):
+    """A team's finished matches strictly before `before`.
+
+    Built for the anti-leakage rule: the cutoff is in the SQL, so no caller can forget it
+    and no feature can accidentally look at the future.
+    """
+    cutoff = str(before)[:10]
+    sql = ("SELECT * FROM fixtures WHERE status='finished' AND kickoff_utc < ? "
+           "AND (home_team_id=? OR away_team_id=?)")
+    params = [cutoff, int(team_id), int(team_id)]
+    if venue == "home":
+        sql += " AND home_team_id=?"
+        params.append(int(team_id))
+    elif venue == "away":
+        sql += " AND away_team_id=?"
+        params.append(int(team_id))
+    if league_id is not None:
+        sql += " AND league_id=?"
+        params.append(int(league_id))
+    if exclude_fixture:
+        sql += " AND NOT (provider_fixture_id=?)"
+        params.append(str(exclude_fixture))
+    sql += " ORDER BY kickoff_utc DESC LIMIT ?"
+    params.append(int(limit))
+    with connect(db_path) as conn:
+        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+
+def stats_for(provider_fixture_id, provider="api-football", db_path=None):
+    """Match statistics for one fixture as {"home": {...}, "away": {...}} (may be empty)."""
+    with connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM match_stats WHERE provider=? AND provider_fixture_id=?",
+            (provider, str(provider_fixture_id)),
+        ).fetchall()
+    out = {}
+    for row in rows:
+        d = dict(row)
+        out[d["side"]] = {k: d[k] for k in STAT_COLUMNS}
+    return out
+
+
+def stats_attempted(provider_fixture_id, provider="api-football", db_path=None):
+    """Has a statistics fetch already been tried for this fixture (whether or not it worked)?"""
+    with connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT outcome FROM stats_attempts WHERE provider=? AND provider_fixture_id=?",
+            (provider, str(provider_fixture_id)),
+        ).fetchone()
+        return row["outcome"] if row else None
+
+
+def mark_stats_attempt(provider_fixture_id, outcome, provider="api-football", db_path=None):
+    """Record that a statistics fetch was attempted, and what came back."""
+    with connect(db_path) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO stats_attempts "
+            "(provider, provider_fixture_id, attempted_at, outcome) VALUES (?,?,?,?)",
+            (provider, str(provider_fixture_id), utc_now(), outcome),
+        )
+
+
+def conflicts(db_path=None):
+    """Every fixture flagged as contradictory, for review in the UI/logs."""
+    with connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM fixtures WHERE suspended=1 ORDER BY last_synced DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def change_history(provider_fixture_id, db_path=None):
+    with connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM fixture_changes WHERE provider_fixture_id=? ORDER BY id",
+            (str(provider_fixture_id),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def summary(db_path=None):
+    """Counts for the sidebar: how much data the store actually holds."""
+    with connect(db_path) as conn:
+        fixtures = conn.execute("SELECT COUNT(*) FROM fixtures").fetchone()[0]
+        stats = conn.execute("SELECT COUNT(*) FROM match_stats").fetchone()[0]
+        flagged = conn.execute("SELECT COUNT(*) FROM fixtures WHERE suspended=1").fetchone()[0]
+        last = conn.execute("SELECT MAX(finished_at) FROM sync_log WHERE ok=1").fetchone()[0]
+    return {"fixtures": fixtures, "stats": stats, "flagged": flagged, "last_sync": last}
+
+
+def freshness(provider_fixture_id, max_age_minutes=30, provider="api-football", db_path=None):
+    """Is this fixture's stored copy recent enough to trust? Returns (bool, message)."""
+    row = get_fixture(provider_fixture_id, provider, db_path)
+    if not row:
+        return False, "fixture not stored"
+    try:
+        synced = datetime.fromisoformat(row["last_synced"])
+        if synced.tzinfo is None:
+            synced = synced.replace(tzinfo=timezone.utc)
+    except Exception:
+        return False, "unknown last sync time"
+    age = (datetime.now(timezone.utc) - synced).total_seconds() / 60.0
+    if age > max_age_minutes:
+        return False, f"stored {age:.0f} minutes ago (limit {max_age_minutes})"
+    return True, f"stored {age:.0f} minutes ago"
