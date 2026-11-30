@@ -26,6 +26,7 @@ Read the files in this order; each one only needs the ones before it.
 | `features.py` | Turns stored results into form numbers | Deterministic, weighted, and cut strictly before kickoff |
 | `predictor.py` | Poisson scoreline model | The maths. No network, no model, no randomness |
 | `explain.py` | Optional Gemini prose about finished numbers | Presentation only; cannot alter a probability |
+| `validation.py` | The single gate: may this fixture be predicted? | One place for the status/flag/kickoff rules, so the UI and engine cannot disagree |
 | `pipeline.py` | Sequences the above and guards the edges | Where sync, refresh and refusal decisions live |
 | `backtest.py` | Scores the engine on stored results | So performance claims are measured, not asserted |
 | `app.py` | The Streamlit UI | Formats results; computes nothing |
@@ -198,7 +199,8 @@ Stated plainly, because a prediction app that oversells is worse than none:
 
 ```
 app.py                     Streamlit UI
-pipeline.py                sync + predict orchestration, conflict prevention
+pipeline.py                sync + predict orchestration
+validation.py              the single predictability gate (Phase 8)
 provider_apifootball.py    API-Football client (Transport, quota, mapping)
 canonical.py               SQLite store: fixtures, statistics, changes, sync log
 features.py                deterministic feature engineering

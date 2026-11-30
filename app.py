@@ -54,6 +54,7 @@ import features
 import pipeline
 import predictor
 import provider_apifootball as provider
+import validation
 from explain import gemini_key
 
 st.set_page_config(page_title="IszyPred", page_icon="⚽", layout="wide")
@@ -550,8 +551,14 @@ with tab_day:
             if not usable:
                 store_maintenance_and_load(sync)
             if usable:
-                upcoming = [f for f in fixtures
-                            if f.get("status") in ("scheduled", "live")][:limit]
+                upcoming, refused = validation.filter_predictable(fixtures)
+                upcoming = upcoming[:limit]
+                if refused:
+                    # Named, not hidden: a match nobody can predict is still information.
+                    st.caption(f"{len(refused)} fixture(s) on this date cannot be predicted: "
+                               + "; ".join(f"{f['home_team']} vs {f['away_team']} "
+                                           f"({f['refusal']})" for f in refused[:3])
+                               + ("…" if len(refused) > 3 else ""))
                 if not upcoming:
                     st.info(f"No upcoming fixtures stored for {day.isoformat()}. "
                             f"{len(fixtures)} record(s) exist, none still to be played.")

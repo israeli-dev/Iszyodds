@@ -40,7 +40,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # not installed from PyPI, so the requirements check must skip them.
 LOCAL_MODULES = {
     "provider_apifootball", "canonical", "features", "predictor", "explain",
-    "pipeline", "backtest",
+    "pipeline", "backtest", "validation",
 }
 
 # Modules retired in v6.0.0. They still exist under legacy/ for reference, but a top-level
@@ -52,7 +52,7 @@ FAILED: list[str] = []
 # a preserved reference and is never imported by anything the user runs.
 SHIPPING_FILES = (
     "app.py", "provider_apifootball.py", "canonical.py", "features.py",
-    "predictor.py", "explain.py", "pipeline.py", "backtest.py",
+    "predictor.py", "explain.py", "pipeline.py", "backtest.py", "validation.py",
 )
 
 
@@ -143,7 +143,7 @@ def main() -> int:
     # Only the modules the ENGINE actually depends on. pipeline.py is excluded on purpose:
     # it is the one place allowed to call explain.explain() once the numbers are final.
     data_path = ("provider_apifootball.py", "canonical.py", "features.py",
-                 "predictor.py", "backtest.py")
+                 "predictor.py", "backtest.py", "validation.py")
     model_endpoints = ("generativelanguage.googleapis.com", "api.groq.com",
                        "api.openai.com", "api.anthropic.com")
     for fname in data_path:
@@ -246,6 +246,7 @@ def main() -> int:
         import pipeline  # noqa: F401
         import predictor  # noqa: F401
         import provider_apifootball  # noqa: F401
+        import validation  # noqa: F401
 
         check(predictor.MODEL_VERSION.startswith("v6"),
               f"predictor reports its version ({predictor.MODEL_VERSION})")
@@ -257,6 +258,23 @@ def main() -> int:
         check(callable(pipeline.predict_fixture), "pipeline exposes predict_fixture()")
         check(callable(backtest.run), "backtest exposes run()")
         check(callable(explain.explain), "explain exposes explain()")
+
+        # Phase 8: the predictability rules must live in ONE place. If another module
+        # re-implements the status check, the UI and the engine can start disagreeing about
+        # which matches are eligible - which is the failure this module exists to prevent.
+        validation_src = (ROOT / "validation.py").read_text(encoding="utf-8")
+        check("PREDICTABLE_STATUSES" in validation_src,
+              "validation.py owns the predictable-status rule")
+        for fname in ("pipeline.py", "app.py", "backtest.py"):
+            other = (ROOT / fname).read_text(encoding="utf-8")
+            check("PREDICTABLE_STATUSES" not in other,
+                  f"{fname} defers to validation.py instead of redefining the rule"
+                  if "PREDICTABLE_STATUSES" not in other
+                  else f"{fname} re-implements the predictable-status rule")
+        check(validation.check_fixture({"status": "postponed", "kickoff_utc": "x"})[0] is False,
+              "a postponed fixture is refused by the gate")
+        check(validation.check_fixture({"status": "scheduled", "kickoff_utc": "x"})[0] is True,
+              "a scheduled fixture passes the gate")
         check(callable(canonical.store_fixtures), "canonical exposes store_fixtures()")
 
         # The markets the spec requires must all be produced by the engine.

@@ -41,6 +41,7 @@ import explain
 import features
 import predictor
 import provider_apifootball as provider
+import validation
 
 # How many past matches to pull per team when filling history. 15 covers the largest window
 # the feature module supports, with a little slack for cup games that get filtered out.
@@ -48,25 +49,6 @@ HISTORY_DEPTH = 20
 
 # A fixture whose stored copy is older than this is refreshed before it is predicted.
 FRESHNESS_MINUTES = 30
-
-# The only statuses that can carry a pre-match prediction. `live` is included because a
-# match in progress still has a result to come and the pre-match model is the honest base
-# for it; everything else is either finished or not going to be played as scheduled.
-PREDICTABLE_STATUSES = ("scheduled", "live")
-
-# Human wording for the refusals, so the UI never shows a bare internal code.
-STATUS_LABELS = {
-    "finished": "finished",
-    "postponed": "postponed",
-    "cancelled": "cancelled",
-    "abandoned": "abandoned",
-    "suspended": "suspended",
-    "interrupted": "interrupted",
-    "awarded": "awarded by the competition (not played)",
-    "walkover": "a walkover (not played)",
-    "unknown": "of unknown status",
-}
-
 
 def _now():
     return datetime.now(timezone.utc)
@@ -220,21 +202,12 @@ def predict_fixture(fixture_id, window=features.DEFAULT_WINDOW, db_path=None,
         return out
     out["fixture"] = fixture
 
-    # ---- status guard: only a match that has not started can be predicted ----
-    #
-    # Written as an ALLOW-LIST, not a deny-list. The provider publishes twenty status codes,
-    # and several of them (awarded, walkover, interrupted) describe a match that is decided
-    # administratively or has stopped - neither has a pre-match prediction to make. A
-    # deny-list would let any code we forgot about through, so the rule is inverted: predict
-    # only what is genuinely still to be played.
-    status = fixture.get("status")
-    if status not in PREDICTABLE_STATUSES:
-        label = STATUS_LABELS.get(status, status)
-        out["reason"] = f"match is {label} - no pre-match prediction is valid"
-        out["status_warning"] = True
-        return out
-    if fixture.get("suspended"):
-        out["reason"] = f"fixture flagged: {fixture.get('conflict_note') or 'conflicting provider data'}"
+    # ---- the central gate: status, flags, kickoff, existing result ----
+    # All of it lives in validation.check_fixture() so the pipeline, the UI and the
+    # backtest cannot drift apart on what "predictable" means.
+    ok, why = validation.check_fixture(fixture)
+    if not ok:
+        out["reason"] = why
         out["status_warning"] = True
         return out
 
@@ -282,7 +255,7 @@ def predict_day(date_str, window=features.DEFAULT_WINDOW, limit=12, db_path=None
         fixtures = canonical.fixtures_on(date_str, db_path=db_path)
 
     if only_upcoming:
-        fixtures = [f for f in fixtures if f.get("status") in ("scheduled", "live")]
+        fixtures, _refused = validation.filter_predictable(fixtures)
 
     fixtures = fixtures[:limit]
     results = []
