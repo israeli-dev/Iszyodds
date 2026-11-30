@@ -124,7 +124,7 @@ Each stage ships with tests and is complete on its own. Nothing is left half-wir
 | **S1** ✅ | Acquisition repair: `to=`-bounded history, league-wide baseline, batched statistics, session memo | **Done.** See "Stage 1 result" below. |
 | **S2** | Evidence layer + reconciliation (Phase 4) | Provenance must exist before eligibility can reason about it |
 | **S3** | Eligibility / team fairness (Phase 7) | Symmetrical missing-data policy, sample-size fairness |
-| **S4** | Market registry + readiness/abstention (Phases 8, 11) | The strategic fix for "one missing dataset kills everything" |
+| **S4** ✅ | Market registry + readiness/abstention (Phases 8, 11) | **Done.** See "Stage 4 result". |
 | **S5** | Model families: Dixon-Coles, Elo, baseline, validated ensemble (Phase 9) | Needs the eligibility layer to define valid feature subsets |
 | **S6** | Calibration, uncertainty, disagreement (Phase 10) | Needs out-of-sample predictions from S5 |
 | **S7** | Snapshots + reproducibility (Phase 12) | Needs stable model outputs |
@@ -221,3 +221,57 @@ module-level alias captured once at import. Tests substitute a fake by patching
 `provider_apifootball`, so the fake was silently ignored and calls fell through to the real
 HTTP client. Both modules now resolve the provider through the module object, and
 `install_fake()` patches every consumer rather than only `pipeline`.
+
+---
+
+## Stage 4 result
+
+The other half of the user's complaint — "it's difficult to get complete data that leads to
+a prediction" — was architectural, not a data shortage. The engine had one switch: predict
+everything, or refuse everything. A missing corners dataset suppressed the 1X2 line, which
+never used corners.
+
+### What changed
+
+`markets.py` declares, for each market, what it requires, what merely improves it, and how
+much history is enough. `predictor.predict()` now assesses every market independently and
+returns a per-market verdict alongside the numbers.
+
+Measured on a fixture where the provider publishes shots and possession but **no corners**:
+
+| Market | Before | After |
+|---|---|---|
+| Match result (1X2) | refused with everything else | ✅ ready |
+| Double chance | refused | ✅ ready |
+| Over/Under 1.5, 2.5, 3.5 | refused | ✅ ready |
+| Both teams to score | refused | ✅ ready |
+| Correct score | refused | ✅ ready |
+| Team goals | refused | ✅ ready |
+| Total shots | refused | ⏸️ abstained (4 matches, needs 5) |
+| Shots on target | refused | ⏸️ abstained |
+| Corners | refused | ⏸️ abstained |
+
+Six markets produced where the old design produced none, and the three that are missing are
+named with their reason instead of being silently absent.
+
+### Three bugs found while building it
+
+1. **Readiness checked presence, not usability.** A league baseline with `available: True`
+   and no goal averages was counted as ready, so the UI would have promised a 1X2 market the
+   engine then refused with "league baseline unavailable". The registry now requires the
+   numbers the model actually divides by.
+
+2. **`acquisition.py` captured the provider in an import-time alias**, so a fake installed by
+   patching the provider module was silently ignored and calls fell through to the real HTTP
+   client. Both modules now resolve through the module object.
+
+3. **The test fake mirrored the bug rather than the provider.** It applied `last` after
+   filtering instead of at the query, which is why the suite stayed green while the app
+   refused every match. It now truncates at the query, like the real API.
+
+### Team fairness (Phase 7) is implemented, not just documented
+
+A paired comparative feature is used only when **both** teams have it. With home shot data
+present and away shot data missing, the shots market is refused — and refused identically
+when the situation is mirrored. The better-documented team never gains an advantage, and
+half a comparison is never presented as a comparison.

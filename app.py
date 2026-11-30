@@ -329,6 +329,27 @@ def render_prediction(result, fixture):
     dc[1].metric("Double chance 12", pct(probs.get("double_chance_12")))
     dc[2].metric("Double chance X2", pct(probs.get("double_chance_x2")))
 
+    # --- market coverage ---
+    readiness = prediction.get("market_readiness") or {}
+    if readiness:
+        st.markdown("##### Market coverage")
+        st.caption("Each market is judged on its own evidence. An unavailable market does "
+                   "not suppress the others.")
+        state_marks = {
+            "READY": "✅ ready",
+            "READY_WITH_LIMITATIONS": "🟡 ready, partial data",
+            "NOT_READY": "⛔ unavailable",
+            "ABSTAIN": "⏸️ abstained",
+        }
+        rows_m = []
+        for name, m in readiness.items():
+            rows_m.append({
+                "Market": m.get("label", name),
+                "Status": state_marks.get(m.get("state"), m.get("state")),
+                "Detail": m.get("reason", ""),
+            })
+        st.dataframe(rows_m, width="stretch", hide_index=True)
+
     # --- scorelines ---
     left, right = st.columns([3, 2])
     with left:
@@ -619,6 +640,12 @@ with tab_day:
                 p = pred["probabilities"]
                 summary = (f"1X2 {pct(p.get('home_win'), 0)} / {pct(p.get('draw'), 0)} / "
                            f"{pct(p.get('away_win'), 0)}")
+                n_ready = len(pred.get("markets_ready") or [])
+                n_all = len(pred.get("market_readiness") or {}) or n_ready
+                if n_ready < n_all:
+                    # Partial coverage is the normal case, so it is stated as a fact rather
+                    # than hidden behind a warning colour.
+                    summary += f" · {n_ready}/{n_all} markets"
             else:
                 summary = "no prediction"
 
