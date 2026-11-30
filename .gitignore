@@ -8,3 +8,8 @@ team_ids.json
 iszyodds.db
 iszyodds.db-journal
 iszyodds.db-wal
+
+# v6.2: the champion/challenger promotion log. Runtime state, not source - it records what
+# model was serving when, which differs per deployment and must never be merged between
+# them. The code that writes it is committed; the history it produces is not.
+promotion_history.jsonl

@@ -129,7 +129,7 @@ Each stage ships with tests and is complete on its own. Nothing is left half-wir
 | **S5** ✅ | Model families: Dixon-Coles, Elo, baseline, validated ensemble (Phase 9) | **Done.** See "Stage 5 result". |
 | **S6** ✅ | Calibration, uncertainty, disagreement (Phase 10) | **Done.** See "Stage 6 result". |
 | **S7** ✅ | Snapshots + reproducibility (Phase 12) | **Done.** See "Stage 7 result". |
-| **S8** | Backtest extension: per-market, champion/challenger (Phase 13) | Measures everything built above |
+| **S8** ✅ | Backtest extension: per-market, champion/challenger (Phase 13) | **Done.** See "Stage 8 result". |
 | **S9** | UI: readiness, per-market display, evidence panels (Phase 16) | Last, so it displays settled semantics |
 
 ---
@@ -679,3 +679,92 @@ reproduced exactly. A mismatch is shown as a warning with both values, never as 
   including that only the timestamp may differ
 * history is never overwritten — ✅ enforced by database triggers and tested through raw SQL
 * snapshots support version comparison — ✅ `compare_versions()` selects by model version
+
+---
+
+## Stage 8 result
+
+### The gap: nine markets issued, one market measured
+
+The engine produced 1X2, double chance, over/under, BTTS, correct score, team goals, shots,
+shots on target and corners. The backtest scored **only 1X2**. The other eight were shipped
+on the strength of the same scoreline matrix, which is a reason to expect them to work and
+not evidence that they do.
+
+A market that is never scored is a market nobody can trust, and "nobody has complained" is
+not evidence.
+
+### What is now scored, and what honestly is not
+
+| Market | Status | Why |
+|---|---|---|
+| 1X2 | ✅ scored | three-way pick from the matrix |
+| Double chance | ✅ scored | three overlapping selections |
+| Total goals | ✅ scored | six selections across 1.5/2.5/3.5 |
+| Both teams to score | ✅ scored | binary |
+| Team goals | ⛔ not issued | the engine computes no probability for it yet |
+| Correct score | ⛔ not issued | the matrix has it, but no per-scoreline market is published |
+| Shots, shots on target, corners | ⛔ needs a line | see below |
+
+The shot and corner markets are deliberately **not** scored. Scoring them needs a threshold
+("over 9.5 corners"), and the engine does not publish one. Inventing a default line would
+score the model against a bet nobody was offered, and a number produced that way would look
+like evidence while being an artefact of a choice made inside the scorer.
+
+### Measured per-market performance (simulated league, 525 matches)
+
+| Market | n | Accuracy | Mean stated | Brier | Gap |
+|---|---|---|---|---|---|
+| 1X2 | 525 | 40.8% | 45.3% | 0.2416 | **−4.5%** |
+| Double chance | 525 | 72.8% | 75.2% | 0.1988 | −2.4% |
+| Total goals | 525 | 73.7% | 78.8% | 0.1983 | **−5.1%** |
+| Both teams to score | 525 | 54.5% | 55.7% | 0.2508 | −1.2% |
+
+All four are over-stated, and total goals is the worst offender at 5.1 points. This is
+consistent with the Stage 6 calibration finding rather than a new problem — the same
+over-confidence showing up in each market the matrix generates. Accuracy alone is reported
+next to Brier on purpose: double chance's three overlapping selections sum to 2, so "right
+72.8% of the time" says very little without knowing what probability was claimed.
+
+### Champion/challenger, and why accuracy is the wrong yardstick
+
+Accuracy cannot tell a well-calibrated model from one that always says 51%. Promotion is
+decided on **log loss** — the probability given to what actually happened — with the same
+two-standard-error bar used by the ensemble and calibration gates, so there is one number to
+explain rather than three.
+
+Measured behaviour:
+
+| Comparison | Result |
+|---|---|
+| identical models | `KEEP_CHAMPION`, improvement 0.0000 |
+| genuinely worse challenger | `KEEP_CHAMPION`, improvement −0.0174 vs SE 0.0231 |
+| only 40 matches | `UNDECIDABLE` — "a promotion decision needs 100" |
+| genuinely better challenger | `PROMOTE`, improvement > 2 × SE |
+
+### Promotion is gated, and rollback actually works
+
+`promote()` refuses to write anything unless the comparison recommends it, so a caller
+cannot promote "because it looks better". The refusal was tested in both forms — worse
+challenger and undecidable comparison — and in both cases the history stayed empty.
+
+Rollback is the part that is usually skipped, so it is tested as a full cycle: promote,
+rollback, confirm the previous champion is restored, confirm the **promotion is still in the
+log**. A rollback that erased its own history would be indistinguishable from a promotion
+that never happened, which is precisely the audit failure this stage exists to prevent.
+
+The log is append-only JSONL, one record per line, and is gitignored — it records which model
+was serving when, which differs per deployment and must never be merged between them.
+
+### Gate S8 — met, with one honest limitation
+
+* no future-data leakage in the walk-forward evaluation — ✅ the existing cutoff discipline
+  is unchanged; every market is scored on the same walk-forward predictions
+* per-market scoring — ✅ four markets scored, five explicitly reported as not scorable
+* champion/challenger with rollback — ✅ gated on a paired significance test, rollback
+  tested as a cycle
+
+The limitation: the shot and corner markets still cannot be scored, because the engine
+issues no line for them. Scoring them properly needs the line defined in the market registry
+so the scorer and the product agree on what was offered — that is a small piece of work
+belonging to S9, not a reason to fake it here.

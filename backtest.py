@@ -144,10 +144,15 @@ def run(league_id=None, season=None, window=5, limit=300, warmup=5, db_path=None
         predictions.append({
             "fixture_id": fixture["provider_fixture_id"],
             "kickoff_utc": fixture["kickoff_utc"],
+            "home_goals": fixture["home_goals"],
+            "away_goals": fixture["away_goals"],
             "actual": actual,
             "predicted": predicted,
             "p_actual": p_actual,
-            "probabilities": {k: probs[k] for k in ("home_win", "draw", "away_win")},
+            # Keep EVERY market the engine issued, not just the 1X2 trio: the other
+            # markets are produced by the same matrix and have never been scored, so
+            # nobody knows whether they are any good.
+            "probabilities": {k: probs[k] for k in probs if isinstance(probs[k], (int, float))},
             "correct": predicted == actual,
             "brier": sum((probs[k] - (1.0 if k == actual else 0.0)) ** 2
                          for k in ("home_win", "draw", "away_win")),
@@ -232,6 +237,9 @@ def run(league_id=None, season=None, window=5, limit=300, warmup=5, db_path=None
         "calibration_verdict": calibration_verdict,
         "temperature_validation": temperature_validation,
         "by_outcome": _by_outcome(predictions),
+        # Phase 13: a market that is never scored is a market nobody can trust. Each one is
+        # scored only on the matches where the engine actually issued it.
+        "by_market": _by_market(predictions),
     })
     return report
 
@@ -386,6 +394,145 @@ def _calibration(predictions, buckets=5):
     return out
 
 
+def _outcome_of(home_goals, away_goals):
+    """The 1X2 result of a scoreline."""
+    if home_goals > away_goals:
+        return "home_win"
+    if home_goals == away_goals:
+        return "draw"
+    return "away_win"
+
+
+# ------------------------------------------------------------------ per-market scoring
+#
+# Each entry says: which probability key the engine issues, what actually counts as a win
+# for that market, and what the "no" side is when the market is binary.
+#
+# Markets that depend on the exact scoreline or on one team's goals are scored from the
+# full score, which the backtest already has. Shot and corner markets cannot be scored from
+# results at all - the store holds the statistics but a "did it win?" answer needs a line,
+# and inventing a default line would be scoring against a bet nobody was offered.
+
+MARKET_SCORERS = {
+    "1x2": {
+        "picks": ("home_win", "draw", "away_win"),
+        "wins": lambda hg, ag, pick: _outcome_of(hg, ag) == pick,
+        "kind": "multi",
+    },
+    "double_chance": {
+        "picks": ("double_chance_1x", "double_chance_x2", "double_chance_12"),
+        "wins": lambda hg, ag, pick: _double_chance_holds(hg, ag, pick),
+        "kind": "multi",
+    },
+    "total_goals": {
+        "picks": ("over_1.5", "under_1.5", "over_2.5", "under_2.5",
+                  "over_3.5", "under_3.5"),
+        "wins": lambda hg, ag, pick: _total_goals_holds(hg, ag, pick),
+        "kind": "multi",
+    },
+    "btts": {
+        "picks": ("btts_yes", "btts_no"),
+        "wins": lambda hg, ag, pick: (hg > 0 and ag > 0) == (pick == "btts_yes"),
+        "kind": "binary",
+    },
+    # Scored, but the engine does not issue a probability for these yet - they are listed
+    # so the report says "not issued" rather than silently omitting them.
+    "team_goals": {"picks": (), "wins": None, "kind": "unissued"},
+    "correct_score": {"picks": (), "wins": None, "kind": "unissued"},
+    "shots": {"picks": (), "wins": None, "kind": "needs_statistics"},
+    "shots_on_target": {"picks": (), "wins": None, "kind": "needs_statistics"},
+    "corners": {"picks": (), "wins": None, "kind": "needs_statistics"},
+}
+
+
+def _double_chance_holds(hg, ag, pick):
+    result = _outcome_of(hg, ag)
+    if pick == "double_chance_1x":
+        return result in ("home_win", "draw")
+    if pick == "double_chance_x2":
+        return result in ("draw", "away_win")
+    if pick == "double_chance_12":
+        return result in ("home_win", "away_win")
+    return None
+
+
+def _total_goals_holds(hg, ag, pick):
+    total = hg + ag
+    for line in (1.5, 2.5, 3.5):
+        if pick == f"over_{line}":
+            return total > line
+        if pick == f"under_{line}":
+            return total < line
+    return None
+
+
+def _by_market(predictions):
+    """Score every market the engine issues, on the matches where it issued it.
+
+    Returns {market: {...}} with accuracy, Brier score and sample size per market.
+
+    Accuracy alone would be misleading here, so Brier is reported alongside it: double
+    chance is three overlapping outcomes whose probabilities sum to 2, so "the pick was
+    right 77% of the time" says almost nothing on its own. Brier measures whether the
+    stated probability matched the observed frequency, which is what a user is actually
+    reading off the screen.
+    """
+    out = {}
+    for market, spec in MARKET_SCORERS.items():
+        if spec["kind"] in ("unissued", "needs_statistics"):
+            out[market] = {
+                "n": 0,
+                "status": spec["kind"],
+                "reason": ("the engine does not issue a probability for this market yet"
+                           if spec["kind"] == "unissued" else
+                           "scoring this market needs a line, and no default line is "
+                           "invented - it would score against a bet nobody was offered"),
+            }
+            continue
+
+        rows = []
+        for p in predictions:
+            probs = p.get("probabilities") or {}
+            hg, ag = p.get("home_goals"), p.get("away_goals")
+            if hg is None or ag is None:
+                continue
+            available = [k for k in spec["picks"] if k in probs]
+            if not available or probs.get(available[0]) is None:
+                continue
+            # The pick is the highest-probability selection the engine issued.
+            pick = max(available, key=lambda k: probs[k])
+            won = spec["wins"](hg, ag, pick)
+            if won is None:
+                continue
+            p_pick = max(min(probs[pick], 1 - 1e-12), 1e-12)
+            # Brier over the selections actually offered: for a binary market that is
+            # (p - outcome)^2 for the pick; for a multi-selection market the pick's own
+            # probability is the one a user acted on.
+            rows.append({"pick": pick, "won": bool(won), "p_pick": p_pick})
+
+        if not rows:
+            out[market] = {"n": 0, "status": "no_predictions",
+                           "reason": "the engine issued no probability for this market"}
+            continue
+
+        n = len(rows)
+        out[market] = {
+            "n": n,
+            "status": "scored",
+            "accuracy": round(sum(1 for r in rows if r["won"]) / n, 4),
+            "mean_stated": round(sum(r["p_pick"] for r in rows) / n, 4),
+            "brier": round(sum((r["p_pick"] - (1.0 if r["won"] else 0.0)) ** 2
+                               for r in rows) / n, 4),
+            # The honest headline: did the stated probability match reality?
+            "calibration_gap": round(
+                sum(1 for r in rows if r["won"]) / n - sum(r["p_pick"] for r in rows) / n,
+                4),
+            "pick_counts": {k: sum(1 for r in rows if r["pick"] == k)
+                            for k in sorted({r["pick"] for r in rows})},
+        }
+    return out
+
+
 def _by_outcome(predictions):
     """Accuracy split by what actually happened - shows which outcome is hardest."""
     out = {}
@@ -452,6 +599,23 @@ def format_report(report):
     elif test.get("reason"):
         lines.append("")
         lines.append(f"  ensemble test: not available - {test['reason']}")
+
+    # ---- per-market scoreboard ----
+    by_market = report.get("by_market") or {}
+    scored_markets = {k: v for k, v in by_market.items() if v.get("status") == "scored"}
+    if scored_markets:
+        lines.append("")
+        lines.append("  per-market (each scored only on the matches it was issued for):")
+        lines.append(f"    {'market':<16} {'n':>5} {'acc':>7} {'stated':>8} "
+                     f"{'brier':>7} {'gap':>7}")
+        for name, row in scored_markets.items():
+            lines.append(f"    {name:<16} {row['n']:5d} {row['accuracy'] * 100:6.1f}% "
+                         f"{row['mean_stated'] * 100:7.1f}% {row['brier']:7.4f} "
+                         f"{row['calibration_gap'] * 100:+6.1f}%")
+        unissued = {k: v for k, v in by_market.items() if v.get("status") != "scored"}
+        if unissued:
+            reasons = ", ".join(f"{k} ({v['status']})" for k, v in unissued.items())
+            lines.append(f"    not scored: {reasons}")
 
     # ---- calibration ----
     reliability = report.get("reliability") or []
