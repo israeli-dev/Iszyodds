@@ -388,6 +388,22 @@ def predict(features, window=None):
         evidence_record = {"summary": {"has_conflict": False},
                            "error": f"{type(exc).__name__}: {exc}"}
 
+    # Split the five things that must not be merged. Built after the numbers above so it
+    # describes what was actually produced rather than what was intended.
+    try:
+        import calibration as _calibration
+        outlook = _calibration.describe({
+            "probabilities": probabilities,
+            "completeness": completeness,
+            "disagreement": None,      # filled in below, once the models have run
+            "match_state": match_state,
+            "market_readiness": by_market,
+            "markets_ready": sorted(usable),
+            "evidence": evidence_record,
+        })
+    except Exception as exc:
+        outlook = {"error": f"{type(exc).__name__}: {exc}"}
+
     # Run the independent model families. Imported here rather than at module scope because
     # models.py imports predictor.py for the shared maths - a cycle that Python tolerates
     # only if one side imports lazily.
@@ -404,6 +420,14 @@ def predict(features, window=None):
         models_out, models_abstained = {}, {"_error": f"{type(exc).__name__}: {exc}"}
         disagreement_info = {"available": False, "reason": "model comparison failed"}
 
+    if isinstance(outlook, dict) and "disagreement" in outlook:
+        outlook["disagreement"] = {
+            "available": bool(disagreement_info.get("available")),
+            "level": disagreement_info.get("level"),
+            "max_spread": disagreement_info.get("max_spread"),
+            "note": "how far the independent models are from each other",
+        }
+
     return {
         **base,
         "available": True,
@@ -417,6 +441,12 @@ def predict(features, window=None):
         },
         "probabilities": probabilities,
         "scorelines": top_scorelines(matrix),
+        # Named for what it MEASURES. This value has always described how much input data
+        # was present; calling it "confidence" invited reading it as a statement about the
+        # outcome, which is the conflation the directive forbids. The old key is kept as an
+        # alias for one release so external readers do not break, but nothing in this
+        # codebase reads it, and it is not shown in the interface.
+        "data_quality_level": confidence_label(completeness["percent"], min_matches),
         "confidence": confidence_label(completeness["percent"], min_matches),
         "match_state": match_state,
         "market_readiness": by_market,
@@ -429,6 +459,10 @@ def predict(features, window=None):
         # be able to see that the goals figures are published-and-aggregated while the Elo
         # rating is our own estimate - a single "confidence" number cannot say that.
         "evidence": evidence_record,
+        # Phase 10: probability, data quality, model uncertainty, disagreement and readiness
+        # reported separately. There is deliberately no single "confidence" figure in here -
+        # one number cannot carry four different claims.
+        "outlook": outlook,
         # The reported probabilities above remain the incumbent Poisson model when no
         # validated ensemble exists - the comparison is shown, not silently averaged in.
         "models": models_out,

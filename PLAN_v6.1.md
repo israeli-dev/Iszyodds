@@ -127,7 +127,7 @@ Each stage ships with tests and is complete on its own. Nothing is left half-wir
 | **S3** ✅ | Eligibility / team fairness (Phase 7) | Symmetrical missing-data policy, sample-size fairness |
 | **S4** ✅ | Market registry + readiness/abstention (Phases 8, 11) | **Done.** See "Stage 4 result". |
 | **S5** ✅ | Model families: Dixon-Coles, Elo, baseline, validated ensemble (Phase 9) | **Done.** See "Stage 5 result". |
-| **S6** | Calibration, uncertainty, disagreement (Phase 10) | Needs out-of-sample predictions from S5 |
+| **S6** ✅ | Calibration, uncertainty, disagreement (Phase 10) | **Done.** See "Stage 6 result". |
 | **S7** | Snapshots + reproducibility (Phase 12) | Needs stable model outputs |
 | **S8** | Backtest extension: per-market, champion/challenger (Phase 13) | Measures everything built above |
 | **S9** | UI: readiness, per-market display, evidence panels (Phase 16) | Last, so it displays settled semantics |
@@ -511,3 +511,95 @@ that test fails.
   refused and stays refused when mirrored
 * 3 matches are never treated as equivalent to 15 — ✅ a feature's own sample count governs,
   and the smaller side governs
+
+---
+
+## Stage 6 result
+
+The directive's rule is short and easy to agree with:
+
+> Separate outcome probability from data quality, model uncertainty, disagreement and
+> readiness; never call a 75% probability "75% confidence".
+
+The engine was breaking it in its own output schema. A field named `confidence` was populated
+by `confidence_label(completeness_pct, min_matches)` — a description of how much *input data*
+was present, wearing the name of a statement about the *outcome*. The value was never wrong.
+The name was, and the name is what a reader takes away. The interface compounded it with a
+heading reading **"Confidence"** over a data-completeness figure.
+
+### Five names, five claims
+
+`calibration.py` reports them separately and `predictor.predict()` now returns them as an
+`outlook` object. It deliberately contains no key called `confidence`:
+
+| Reported | Answers |
+|---|---|
+| `probability` | what the model thinks will happen |
+| `data_quality` | how much of the ideal input set was present, and how much is verified |
+| `model_uncertainty` | how undecided the model is about *this* match |
+| `disagreement` | how far the independent models are from each other |
+| `readiness` | which markets the evidence supports |
+| `calibration` | whether a stated probability can be read as a frequency |
+
+The old `confidence` key survives as a documented alias for one release so an external reader
+does not break, but nothing in this codebase reads it and it is not shown anywhere.
+
+### Two measurements that changed the design
+
+**Temperature scaling was fitted and rejected.** Best fit on the training half was T = 0.9;
+applied to held-out matches it made log loss **worse** (1.0569 → 1.0606). A draw-shift
+correction moved the held-out score by 0.0000. Neither is applied. A prettier reliability
+diagram bought by making the held-out score worse is a regression dressed as a fix.
+
+**Entropy is not fit to label uncertainty.** The first implementation banded uncertainty by
+entropy, which labelled a 62% favourite "close" — because every realistic 1X2 distribution
+sits between 0.92 bits (an 80% favourite) and 1.585 bits (three equal outcomes). A measure
+that cannot separate its cases is not a useful label, however respectable it sounds. The level
+now comes from the favourite's probability and the margin over the runner-up; entropy is still
+reported, as a number, with no claim attached.
+
+### A false alarm caught before it shipped
+
+The first verdict logic flagged a bucket with **5 predictions** as a calibration failure. With
+zero successes out of five, the standard error is exactly 0, so `gap > 2 × SE` reads as
+certainty. A handful of matches had become a confident claim about the model.
+
+Buckets now carry `enough_to_judge`, and a bucket below 30 predictions is excluded from the
+verdict — which then says so explicitly: *"1 bucket(s) had too few predictions to judge
+(70-80%)"*. Overall verdicts are refused below 100 scored matches.
+
+### What the engine actually reports on a simulated league
+
+| Bucket | n | Stated | Observed | Gap | Verdict |
+|---|---|---|---|---|---|
+| 30-40% | 164 | 38.1% | 29.9% | −8.2% | beyond noise |
+| 40-50% | 361 | 44.1% | 40.4% | −3.6% | within noise |
+| 50-60% | 163 | 54.3% | 46.0% | −8.3% | beyond noise |
+| 60-70% | 39 | 63.1% | 46.2% | −17.0% | beyond noise |
+| 70-80% | 3 | 75.4% | 33.3% | −42.0% | too few to judge |
+
+Verdict: **OVER_CONFIDENT**. Correction gate: **not applied**. That is the honest position: a
+real defect, measured, and a correction that did not survive testing, so the defect is
+reported rather than papered over.
+
+A separate measurement worth recording: draws are over-stated by about 1.7 points (0.2619
+stated against 0.2448 observed). Small enough that correcting it did not improve log loss, so
+it is documented in `calibration.spec()` rather than adjusted.
+
+### Interface
+
+The "Confidence" heading is gone, replaced by **"Data quality"** — which is what the number
+under it always measured. Four new headline metrics sit side by side (model ambiguity, model
+agreement, markets available, calibration) with an expander explaining why they are kept
+apart. The CSV export column was renamed too, since a misnamed column outlives the screen it
+came from.
+
+### Gate S6 — met
+
+* probabilities, data quality, uncertainty and disagreement are reported separately and never
+  conflated — ✅ asserted at the output-shape level, including that no key is called
+  `confidence`
+* a probability is never presented as confidence — ✅ the word is gone from the output schema
+  and the interface
+* a correction is applied only where held-out testing shows it helps — ✅ and the current
+  verdict is *nothing applied*, which the code obeys

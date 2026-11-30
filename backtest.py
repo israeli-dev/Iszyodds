@@ -196,6 +196,17 @@ def run(league_id=None, season=None, window=5, limit=300, warmup=5, db_path=None
         comparable = {k: v for k, v in model_comparison.items()}
         best = min(comparable, key=lambda k: comparable[k]["log_loss"])
 
+    # ---- calibration: is a stated 60% actually a 60%? ----
+    # Split chronologically, not at random: fitting a correction on later matches and testing
+    # it on earlier ones would be fitting on the future.
+    import calibration as _cal
+    _scored = [{"probabilities": p["probabilities"], "actual": p["actual"],
+                "predicted": p["predicted"]} for p in predictions]
+    _half = len(_scored) // 2
+    reliability = _cal.reliability_table(_scored)
+    calibration_verdict = _cal.calibration_verdict(reliability, total_predictions=len(_scored))
+    temperature_validation = _cal.validate_temperature(_scored[:_half], _scored[_half:])
+
     ensemble_test = _ensemble_test(blend_rows)
 
     report.update({
@@ -213,6 +224,13 @@ def run(league_id=None, season=None, window=5, limit=300, warmup=5, db_path=None
         "brier": round(sum(p["brier"] for p in predictions) / n, 4),
         "baseline_log_loss": round(math.log(3), 4),   # uniform guess, for comparison
         "calibration": _calibration(predictions),
+        # Phase 10: a reliability table with per-bucket sampling error, an explicit verdict,
+        # and the correction gate"s result. The verdict is allowed to be "INSUFFICIENT" -
+        # saying "well calibrated" from 40 matches would be the overstatement this stage
+        # exists to prevent.
+        "reliability": reliability,
+        "calibration_verdict": calibration_verdict,
+        "temperature_validation": temperature_validation,
         "by_outcome": _by_outcome(predictions),
     })
     return report
@@ -434,6 +452,27 @@ def format_report(report):
     elif test.get("reason"):
         lines.append("")
         lines.append(f"  ensemble test: not available - {test['reason']}")
+
+    # ---- calibration ----
+    reliability = report.get("reliability") or []
+    if reliability:
+        lines.append("")
+        lines.append("  reliability (stated probability vs what actually happened):")
+        for row in reliability:
+            flag = "  <- beyond noise" if row["gap_beyond_noise"] else (
+                "  (too few to judge)" if not row["enough_to_judge"] else "")
+            lines.append(f"    {row['bucket']:>8}  n={row['n']:<4} stated "
+                         f"{row['stated'] * 100:5.1f}%  observed {row['observed'] * 100:5.1f}%"
+                         f"  gap {row['gap'] * 100:+6.1f}%  SE {row['standard_error'] * 100:4.1f}%"
+                         f"{flag}")
+    verdict = report.get("calibration_verdict") or {}
+    if verdict.get("status"):
+        lines.append(f"    verdict: {verdict['status']} - {verdict.get('detail', '')}")
+    tval = report.get("temperature_validation") or {}
+    if tval.get("available"):
+        lines.append(f"    correction gate: {'APPLIED' if tval['adopt'] else 'not applied'}"
+                     f" (T={tval['best_temperature']}, held-out "
+                     f"{tval['baseline_log_loss']:.4f} -> {tval['corrected_log_loss']:.4f})")
 
     spread = report.get("disagreement_summary") or {}
     if spread.get("available"):
