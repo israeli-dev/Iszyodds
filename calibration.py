@@ -49,6 +49,9 @@ from __future__ import annotations
 
 import math
 
+# `markets` imports nothing from calibration, so this is a plain import, not a cycle.
+import markets as market_registry
+
 OUTCOMES = ("home_win", "draw", "away_win")
 
 #: Buckets used by the reliability table. Deliberately 10 wide: a 5-bucket table hides a
@@ -393,8 +396,15 @@ def describe(prediction, calibration=None):
 
         "readiness": {
             "match_state": prediction.get("match_state"),
-            "markets_ready": len(prediction.get("markets_ready") or []),
-            "markets_total": len(prediction.get("market_readiness") or {}),
+            # Count what the user can actually read a number for, not what the evidence
+            # merely supports. `market_readiness` has nine entries; five have no model.
+            "markets_ready": len(prediction.get("markets_issued")
+                                 if prediction.get("markets_issued") is not None
+                                 else prediction.get("markets_ready") or []),
+            # Out of EVERY registered market, not just the modelled ones. A denominator of
+            # "issued" would make a fully-populated fixture read "4/4", which looks like
+            # complete coverage when five markets have no model at all.
+            "markets_total": len(market_registry.MARKETS),
             "note": "which markets the evidence supports right now",
         },
 

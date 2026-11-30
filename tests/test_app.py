@@ -196,8 +196,12 @@ def main() -> int:
             record_text = " ".join(str(m.value) for m in at3.markdown)
             check("Recorded" in record_text or "Already recorded" in record_text,
                   "the prediction record is visible on screen")
-            check("Markets available" in metric_labels,
+            check("Markets published" in metric_labels,
                   "market readiness is shown separately")
+            # The panel must not claim a market is available when no model produces it.
+            # "Evidence" and "Probability" are two different columns for exactly this reason.
+            check("Probability" in markdown_all or "no model yet" in markdown_all,
+                  "readiness distinguishes evidence from a published number")
             # No instruction or specification text in the UI.
             check("Phase" not in markdown_all and "directive" not in markdown_all.lower(),
                   "no spec text leaks into the interface")

@@ -61,6 +61,14 @@ BASELINE = eligibility.BASELINE
 #: Every market the engine can produce. `derives_from` documents that a market is a sum
 #: over the scoreline matrix, which is why several of them share identical requirements -
 #: if the matrix exists, all of them do.
+#: Markets the engine publishes a probability for today. Everything else in MARKETS is
+#: assessed for readiness but has NO model behind it yet - the evidence may be sufficient and
+#: the number still does not exist. Keeping the two ideas separate is the whole point of this
+#: set: before it existed, a fully-populated fixture reported "9/9 markets available" while
+#: five of those markets had no probability anywhere in the prediction.
+ISSUED = ("1x2", "double_chance", "total_goals", "btts")
+
+
 MARKETS = {
     "1x2": {
         "label": "Match result (1X2)",
@@ -233,6 +241,16 @@ def assess_market(name, feature_set):
             "reason": spec["why"], "missing": [], "sample": n}
 
 
+def is_issued(name):
+    """Does the engine publish an actual probability for this market?
+
+    Readiness and existence are different questions. `corners` can be READY - the evidence is
+    there - while no corners probability has ever been computed. A UI that shows only the
+    readiness state will promise a market that does not exist.
+    """
+    return name in ISSUED
+
+
 def assess_all(feature_set):
     """Assess every registered market. Returns (by_market, match_state).
 
@@ -240,10 +258,24 @@ def assess_all(feature_set):
     the normal case, and the one the old design could not express.
     """
     by_market = {name: assess_market(name, feature_set) for name in MARKETS}
+
+    # Annotate each market with whether a number can actually be produced. "ready" alone
+    # says the evidence suffices; only READY + issued means the user will see a probability.
+    for name, entry in by_market.items():
+        entry["issued"] = is_issued(name)
+        if entry["state"] in (READY, READY_WITH_LIMITATIONS) and not entry["issued"]:
+            entry["reason"] = ("evidence is sufficient, but no model computes this market "
+                               "yet - so no number is published")
+
     usable = [m for m in by_market.values() if m["state"] in (READY, READY_WITH_LIMITATIONS)]
-    if not usable:
+    issued = [m for m in usable if m["issued"]]
+
+    # The match state describes what the USER GETS, so it counts issued markets, not
+    # merely supported ones. A fixture whose only supportable markets are unissued ones is
+    # NOT_READY in the sense that matters: there is nothing to show.
+    if not issued:
         match_state = NOT_READY
-    elif len(usable) == len(by_market):
+    elif len(issued) == len(MARKETS):
         match_state = READY
     else:
         match_state = PARTIALLY_READY
@@ -251,7 +283,18 @@ def assess_all(feature_set):
 
 
 def ready_markets(feature_set):
-    """Just the names of the markets that can currently be produced."""
+    """Markets whose evidence is sufficient. Not the same as markets you can read a number
+    for - use `issued_markets` for that."""
     by_market, _ = assess_all(feature_set)
     return [name for name, m in by_market.items()
             if m["state"] in (READY, READY_WITH_LIMITATIONS)]
+
+
+def issued_markets(feature_set):
+    """Markets that will actually produce a probability: supported AND modelled.
+
+    This is the honest denominator for any "N of M markets" claim shown to a user.
+    """
+    by_market, _ = assess_all(feature_set)
+    return [name for name, m in by_market.items()
+            if m["state"] in (READY, READY_WITH_LIMITATIONS) and m.get("issued")]

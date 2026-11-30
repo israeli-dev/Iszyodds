@@ -130,7 +130,7 @@ Each stage ships with tests and is complete on its own. Nothing is left half-wir
 | **S6** ✅ | Calibration, uncertainty, disagreement (Phase 10) | **Done.** See "Stage 6 result". |
 | **S7** ✅ | Snapshots + reproducibility (Phase 12) | **Done.** See "Stage 7 result". |
 | **S8** ✅ | Backtest extension: per-market, champion/challenger (Phase 13) | **Done.** See "Stage 8 result". |
-| **S9** | UI: readiness, per-market display, evidence panels (Phase 16) | Last, so it displays settled semantics |
+| **S9** ✅ | UI: readiness, per-market display, evidence panels (Phase 16) | **Done.** See "Stage 9 result". |
 
 ---
 
@@ -153,6 +153,8 @@ A stage is not complete until its gate passes:
    separately and are never conflated.
 7. **S7 gate** — re-running a stored snapshot reproduces identical numbers.
 8. **S8 gate** — no future-data leakage in any walk-forward evaluation.
+9. **S9 gate** — every number on screen must have a model behind it. A market the evidence
+   supports but no model computes is shown as such, never as available.
 
 ---
 
@@ -764,7 +766,74 @@ was serving when, which differs per deployment and must never be merged between 
 * champion/challenger with rollback — ✅ gated on a paired significance test, rollback
   tested as a cycle
 
-The limitation: the shot and corner markets still cannot be scored, because the engine
-issues no line for them. Scoring them properly needs the line defined in the market registry
-so the scorer and the product agree on what was offered — that is a small piece of work
-belonging to S9, not a reason to fake it here.
+The limitation: the shot and corner markets still cannot be scored, and the reason is larger
+than a missing threshold — the engine has **no model for them at all**. `markets.py` assesses
+their readiness but never computes a probability. This was established during Stage 9, which
+corrected an assumption made here: there is no line to define, because there is no number to
+put a line on. Building those models is future work; Stage 9 makes the interface say so
+instead of implying the markets exist.
+
+---
+
+## Stage 9 result
+
+### The defect this stage found
+
+Building the UI panels revealed that the interface had been **promising coverage the engine
+does not provide**. With every statistic present, the market coverage panel reported nine
+markets ready and the summary metric read `8/9`, `9/9` depending on corners — while only four
+markets had a probability anywhere in the prediction.
+
+The measurement, on a real fixture from the test store:
+
+| | Before | After |
+|---|---|---|
+| `markets_ready` (evidence) | 8 markets | 8 markets (unchanged - the evidence *is* there) |
+| `markets_issued` (published) | *did not exist* | **4 markets** |
+| Summary metric | `8/9` | **`4/9`** |
+| Coverage panel | "✅ ready" for five markets with no number | "no model yet" |
+
+The five affected markets are correct score, team goals, total shots, shots on target and
+corners. Their *evidence* is sufficient; their *model* does not exist. Those are different
+facts and the interface was reporting only the first as if it were the second.
+
+### The fix: name the difference instead of blurring it
+
+`markets.ISSUED` now lists the markets the engine actually publishes a probability for, and
+`assess_market()` annotates every market with `issued`. Three consequences:
+
+* **`markets_issued`** is carried in the prediction payload. Any "N of M available" claim is
+  now built from it.
+* **The coverage panel has two columns.** "Evidence" (is the data there?) and "Probability"
+  (is there a number?). A market can be `✅ ready` under the first and `no model yet` under
+  the second, and the reason text says so explicitly.
+* **The denominator is the whole registry.** Counting published markets against *issued*
+  markets would print `4/4`, which looks like complete coverage. It prints `4/9`.
+
+`match_state` also changed meaning: it now requires at least one **issued** market, so a
+fixture whose only supportable markets are unmodelled ones reports NOT_READY. A state that
+said "ready" with nothing to show would be the same lie in a different place.
+
+### The per-market scoreboard, now visible
+
+Stage 8 computed `by_market` and nothing displayed it. The Backtest tab now renders it:
+
+| Market | Matches | Pick correct | Average stated | Gap | Brier |
+|---|---|---|---|---|---|
+| Match result (1X2) | 530 | 43.6% | 45.3% | −1.7% | 0.2491 |
+| Double chance | 530 | 72.5% | 74.8% | −2.3% | 0.2020 |
+| Over/Under goals | 530 | 79.8% | 80.3% | −0.5% | 0.1601 |
+| Both teams to score | 530 | 58.3% | 56.7% | +1.6% | 0.2440 |
+
+Unscored markets appear in their own expander with the reason, rather than being absent from
+a table the user would read as complete.
+
+### Gate S9 — met
+
+* readiness displayed per market, distinguishing evidence from publication — ✅
+* per-market performance displayed — ✅
+* evidence panels present: provenance, model comparison, calibration, prediction record — ✅
+
+The remaining gap is not a UI problem: shots, shots-on-target and corners still have no
+model. Displaying them honestly is what this stage can do; building them is future work, and
+a panel that hid the difference would have made that work look already done.

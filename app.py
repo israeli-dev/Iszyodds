@@ -51,6 +51,7 @@ import streamlit as st
 import backtest
 import canonical
 import features
+import markets as market_registry
 import pipeline
 import predictor
 import provider_apifootball as provider
@@ -357,12 +358,33 @@ def render_prediction(result, fixture):
         }
         rows_m = []
         for name, m in readiness.items():
+            # Two different facts, shown as two columns. The evidence can be sufficient for a
+            # market the engine has no model for - in which case nothing is published, and
+            # saying only "ready" would promise a number the user then cannot find.
+            issued = m.get("issued")
+            if issued is None:
+                issued = name in getattr(market_registry, "ISSUED", ())
+            if issued:
+                shown = "published"
+            elif m.get("state") in ("READY", "READY_WITH_LIMITATIONS"):
+                shown = "no model yet"
+            else:
+                shown = "—"
             rows_m.append({
                 "Market": m.get("label", name),
-                "Status": state_marks.get(m.get("state"), m.get("state")),
+                "Evidence": state_marks.get(m.get("state"), m.get("state")),
+                "Probability": shown,
                 "Detail": m.get("reason", ""),
             })
         st.dataframe(rows_m, width="stretch", hide_index=True)
+        n_published = len(prediction.get("markets_issued")
+                          if prediction.get("markets_issued") is not None
+                          else [m for m in prediction.get("markets_ready") or []])
+        if n_published < len(readiness):
+            st.caption(f"{n_published} market(s) publish a probability. The other "
+                       f"{len(readiness) - n_published} are assessed for evidence only - "
+                       f"the engine has no model for them yet, so no number is shown rather "
+                       f"than an invented one.")
 
     # --- the five things that must not be merged ---
     outlook_payload = prediction.get("outlook") or {}
@@ -380,9 +402,11 @@ def render_prediction(result, fixture):
         cols[1].metric("Models agree",
                        (dis.get("level") or "n/a").capitalize(),
                        help="How close the independent models are to each other.")
-        cols[2].metric("Markets available",
+        cols[2].metric("Markets published",
                        f"{ready.get('markets_ready', 0)}/{ready.get('markets_total', 0)}",
-                       help="Markets the evidence currently supports.")
+                       help="Markets with a published probability, out of all nine markets "
+                            "the engine assesses. Markets the evidence supports but no model "
+                            "computes are not counted as available.")
         cols[3].metric("Calibration",
                        _calibration_word(cal_status),
                        help="Whether a stated probability has matched how often it actually "
@@ -925,6 +949,44 @@ with tab_backtest:
                        "Actually happened": f"{r['observed'] * 100:.1f}%",
                        "Gap": f"{r['gap'] * 100:+.1f}%"}
                       for r in report["calibration"]], width="stretch", hide_index=True)
+
+        # --- per-market scoreboard (Phase 13) ---
+        by_market = report.get("by_market") or {}
+        if by_market:
+            st.markdown("##### Per market")
+            st.caption("Each market is scored only on the matches where it was actually "
+                       "issued. Gap is how far the average stated probability sits from how "
+                       "often the pick came in — near zero means the numbers are honest.")
+            scored_rows = []
+            unscored_rows = []
+            for name, row in by_market.items():
+                label = market_registry.MARKETS.get(name, {}).get("label", name)
+                if row.get("status") == "scored":
+                    scored_rows.append({
+                        "Market": label,
+                        "Matches": row["n"],
+                        "Pick correct": f"{row['accuracy'] * 100:.1f}%",
+                        "Average stated": f"{row['mean_stated'] * 100:.1f}%",
+                        "Gap": f"{row['calibration_gap'] * 100:+.1f}%",
+                        "Brier": f"{row['brier']:.4f}",
+                    })
+                else:
+                    unscored_rows.append({
+                        "Market": label,
+                        "Why not scored": row.get("reason", row.get("status")),
+                    })
+            if scored_rows:
+                st.dataframe(scored_rows, width="stretch", hide_index=True)
+                st.caption("Brier is shown next to accuracy on purpose: double chance's three "
+                           "selections add to 200%, so a high hit rate says little without "
+                           "knowing what probability was claimed.")
+            if unscored_rows:
+                with st.expander(f"Markets not scored ({len(unscored_rows)})"):
+                    st.dataframe(unscored_rows, width="stretch", hide_index=True)
+                    st.caption("These are reported rather than silently omitted. A market "
+                               "with no number behind it cannot be scored, and inventing a "
+                               "line here would score the model against a bet nobody was "
+                               "offered.")
 
         st.markdown("##### By outcome")
         st.dataframe([{"Actual result": k.replace("_", " "), "Matches": v["n"],

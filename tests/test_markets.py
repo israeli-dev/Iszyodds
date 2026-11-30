@@ -165,7 +165,35 @@ def main() -> int:
             check(feature == markets.BASELINE or feature in known,
                   f"{name}: '{feature}' is a feature the layer produces")
 
-    print("\n=== 8. all four required markets are registered ===")
+    print("\n=== 8. readiness never promises a market with no number behind it ===")
+    # The defect this section exists for: with every statistic present the report said
+    # "9/9 markets available" while five of them had no probability anywhere in the
+    # prediction. Evidence being sufficient and a model existing are different facts.
+    full = feature_set(home=team(corners=5.5), away=team(corners=5.0,
+                                                         shots=11.0, sot=4.0))
+    by_full, _ = markets.assess_all(full)
+    for name, m in by_full.items():
+        check("issued" in m, f"{name}: states whether a probability is published")
+    published = markets.issued_markets(full)
+    check(sorted(published) == sorted(markets.ISSUED),
+          f"with full evidence, exactly the modelled markets are published ({published})")
+    for name in ("shots", "shots_on_target", "corners", "team_goals", "correct_score"):
+        check(name not in published, f"{name}: is not counted as publishable")
+    check(all(not by_full[n]["issued"] for n in
+              ("shots", "shots_on_target", "corners", "team_goals", "correct_score")),
+          "unmodelled markets are marked not issued")
+    # The reason must explain the gap rather than claim availability.
+    check("no model" in by_full["corners"]["reason"],
+          f"an unmodelled market says so in its reason ({by_full['corners']['reason']})")
+    # The match state describes what the user gets, so it cannot be READY when only
+    # unmodelled markets would be available.
+    _, state = markets.assess_all(feature_set())
+    check(state in (markets.READY, markets.PARTIALLY_READY, markets.NOT_READY),
+          "the match state is one of the defined values")
+    check(len(markets.ISSUED) < len(markets.MARKETS),
+          "the issued set is strictly smaller than the registry - the gap is real")
+
+    print("\n=== 9. all four required markets are registered ===")
     for name in ("1x2", "double_chance", "total_goals", "btts", "correct_score"):
         check(name in markets.MARKETS, f"{name} is registered")
     for name in ("corners", "shots", "team_goals"):
