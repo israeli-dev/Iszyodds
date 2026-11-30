@@ -282,12 +282,31 @@ def fixtures_by_id(fixture_id):
     return (map_fixture(rows[0]), "") if rows else (None, "fixture not found")
 
 
-def team_fixtures(team_id, last=None, season=None, before=None, league_id=None):
+def team_fixtures(team_id, last=None, season=None, before=None, league_id=None,
+                  venue=None, with_stats=False):
     """A team's fixtures, newest first, optionally cut at `before` (anti-leakage).
 
-    `before` is applied twice on purpose: as a provider parameter AND as a local filter,
-    because a provider that ignores an unknown parameter would silently leak future data
-    into a backtest.
+    THE `last` TRAP - this caused every prediction in the app to be refused
+    ---------------------------------------------------------------------
+    `last=N` means *the newest N fixtures in the season*, and in the middle of a season most
+    of those are **scheduled**. Passing `last=20` to fetch history therefore returns a wall
+    of future fixtures, which the anti-leakage filter below then correctly removes - leaving
+    zero finished matches, and every prediction refused with "no qualifying matches".
+
+    So history must be requested with an upper bound, not a count:
+
+        to=<kickoff date>      -> everything up to that date, newest first
+
+    `last` is still honoured when explicitly supplied, because it is the right parameter for
+    "the 10 most recent results" once the season is over. The distinction is documented here
+    rather than left for the next reader to rediscover.
+
+    `venue` filters to matches the team played at home or away. The Poisson model compares
+    home form with away form, so a flat list is the wrong input: a 5-match window built from
+    a mixed list often contains only 2 home matches, which is below the model's minimum.
+
+    `with_stats=True` asks the provider for per-fixture statistics in the same response
+    (the docs state `fixtures?id=` includes them). That is one request instead of N.
     """
     params = {"team": team_id}
     if season:
@@ -298,15 +317,103 @@ def team_fixtures(team_id, last=None, season=None, before=None, league_id=None):
         params["last"] = last
     elif before:
         params["to"] = str(before)[:10]
+    if with_stats:
+        params["statistics"] = "true"
+
     data, reason = _get("/fixtures", params, ttl=CACHE_TTL_FIXTURES)
     if data is None:
         return None, reason
     out = [map_fixture(f) for f in (data.get("response") or [])]
+
+    if venue == "home":
+        out = [f for f in out if f.get("home_team_id") == int(team_id)]
+    elif venue == "away":
+        out = [f for f in out if f.get("away_team_id") == int(team_id)]
+
     if before:
+        # Applied locally as well as via `to=`, because a provider that ignored an unknown
+        # parameter would silently leak future data into a backtest.
         cutoff = str(before)[:10]
         out = [f for f in out if (f.get("kickoff_utc") or "")[:10] < cutoff]
+
     out.sort(key=lambda f: f.get("kickoff_utc") or "", reverse=True)
     return out, ""
+
+
+def fixtures_by_ids(fixture_ids, with_stats=True):
+    """Fetch up to 20 fixtures in one request, with statistics included.
+
+    The docs state that `/fixtures?id=` and `/fixtures?ids=` return "events, lineups,
+    statistics fixture and players fixture ... in the response", and that `ids` accepts a
+    maximum of 20 ids separated by dashes.
+
+    That changes the cost of assembling history dramatically. Fetching statistics one match
+    at a time costs one request per match - sixteen requests to give two teams a usable
+    history, which on a 100/day plan is a sixth of the budget for a single fixture. The same
+    data arrives in one or two batched requests.
+
+    Returns (fixtures_with_stats, reason) where each fixture is the usual mapped dict plus a
+    `statistics` key holding {"home": {...}, "away": {...}} when the provider included it.
+    """
+    ids = [str(i) for i in (fixture_ids or []) if i is not None][:20]
+    if not ids:
+        return [], ""
+    params = {"ids": "-".join(ids)}
+    data, reason = _get("/fixtures", params, ttl=CACHE_TTL_STATIC)
+    if data is None:
+        return None, reason
+
+    out = []
+    for row in (data.get("response") or []):
+        fixture = map_fixture(row)
+        blocks = row.get("statistics") or []
+        if blocks:
+            parsed, _ = _statistics_from_blocks(
+                blocks, fixture.get("home_team_id"), fixture.get("away_team_id"))
+            fixture["statistics"] = parsed
+        out.append(fixture)
+    return out, ""
+
+
+def league_fixtures(league_id, season, before=None, after=None, only_finished=False):
+    """Every fixture in one competition and season, bounded by date.
+
+    One request returns the whole league, which is what a league scoring baseline needs.
+    Walking day by day with `fixtures_by_date(day, league_ids=[...])` was doing the same job
+    with twenty times the requests and frequently finishing with too small a sample.
+
+    The docs note pagination is possible; `paging.total` is checked and a clear reason is
+    returned rather than silently handing back a partial league.
+    """
+    if not league_id or not season:
+        return None, "a league id and a season are required"
+    params = {"league": int(league_id), "season": int(season)}
+    if before:
+        params["to"] = str(before)[:10]
+    if after:
+        params["from"] = str(after)[:10]
+
+    data, reason = _get("/fixtures", params, ttl=CACHE_TTL_STATIC)
+    if data is None:
+        return None, reason
+
+    rows = [map_fixture(f) for f in (data.get("response") or [])]
+    if only_finished:
+        rows = [f for f in rows if f.get("status") == "finished"]
+    if before:
+        cutoff = str(before)[:10]
+        rows = [f for f in rows if (f.get("kickoff_utc") or "")[:10] < cutoff]
+
+    paging = data.get("paging") or {}
+    total = paging.get("total") or 1
+    if total > 1:
+        # Partial answers are worse than honest ones here: a baseline computed from page 1
+        # of 3 looks complete and is not.
+        return rows, (f"the league spans {total} pages of results and only the first was "
+                      f"read ({len(rows)} fixtures); narrow the date range for a full sample")
+
+    rows.sort(key=lambda f: f.get("kickoff_utc") or "", reverse=True)
+    return rows, ""
 
 
 def head_to_head(team_a, team_b, last=10):
@@ -390,6 +497,15 @@ def fixture_statistics(fixture_id, home_team_id=None, away_team_id=None):
     if not rows:
         return None, "no statistics published for this fixture"
 
+    return _statistics_from_blocks(rows, home_team_id, away_team_id)
+
+
+def _statistics_from_blocks(rows, home_team_id=None, away_team_id=None):
+    """Attribute provider statistics blocks to the home and away side by team id.
+
+    Shared by the single-fixture endpoint and the batched fixtures endpoint, which return
+    the same `[{team, statistics}, ...]` shape.
+    """
     out = {"home": {}, "away": {}}
     sides_inferred = True
 

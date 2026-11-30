@@ -329,6 +329,69 @@ def render_prediction(result, fixture):
     dc[1].metric("Double chance 12", pct(probs.get("double_chance_12")))
     dc[2].metric("Double chance X2", pct(probs.get("double_chance_x2")))
 
+    # --- market coverage ---
+    readiness = prediction.get("market_readiness") or {}
+    if readiness:
+        st.markdown("##### Market coverage")
+        st.caption("Each market is judged on its own evidence. An unavailable market does "
+                   "not suppress the others.")
+        state_marks = {
+            "READY": "✅ ready",
+            "READY_WITH_LIMITATIONS": "🟡 ready, partial data",
+            "NOT_READY": "⛔ unavailable",
+            "ABSTAIN": "⏸️ abstained",
+        }
+        rows_m = []
+        for name, m in readiness.items():
+            rows_m.append({
+                "Market": m.get("label", name),
+                "Status": state_marks.get(m.get("state"), m.get("state")),
+                "Detail": m.get("reason", ""),
+            })
+        st.dataframe(rows_m, width="stretch", hide_index=True)
+
+    # --- how the models compare ---
+    # Every model is shown with its own answer. The headline numbers above are the model the
+    # backtest currently favours; the others are here because a single number hides the fact
+    # that independent methods can reasonably disagree about a fixture.
+    model_payload = prediction.get("models") or {}
+    if model_payload:
+        with st.expander("Model comparison", expanded=False):
+            friendly = {
+                "poisson": "Poisson (goals)",
+                "dixon_coles": "Dixon-Coles (low scores)",
+                "elo": "Elo (results only)",
+                "baseline": "League baseline",
+            }
+            comp = []
+            for name, m in model_payload.items():
+                mp = m.get("probabilities") or {}
+                if not all(k in mp for k in ("home_win", "draw", "away_win")):
+                    continue
+                comp.append({
+                    "Model": friendly.get(name, name),
+                    "Home %": round(mp["home_win"] * 100, 1),
+                    "Draw %": round(mp["draw"] * 100, 1),
+                    "Away %": round(mp["away_win"] * 100, 1),
+                })
+            if comp:
+                st.dataframe(comp, width="stretch", hide_index=True)
+
+            spread = prediction.get("disagreement") or {}
+            if spread.get("available"):
+                level = spread.get("level")
+                worst = spread.get("max_spread") or 0.0
+                st.markdown(
+                    f"Agreement: **{level}** - the models are up to "
+                    f"{worst * 100:.1f} points apart on the most contested outcome."
+                )
+                if level == "high":
+                    st.caption("Treat this fixture with caution: independent methods reach "
+                               "noticeably different conclusions here.")
+            abstained = prediction.get("models_abstained") or {}
+            for name, reason in abstained.items():
+                st.caption(f"{friendly.get(name, name)} did not run: {reason}")
+
     # --- scorelines ---
     left, right = st.columns([3, 2])
     with left:
@@ -562,22 +625,45 @@ with tab_day:
                 if not upcoming:
                     st.info(f"No upcoming fixtures stored for {day.isoformat()}. "
                             f"{len(fixtures)} record(s) exist, none still to be played.")
+                # A day card costs real quota, so the spend is shown rather than discovered
+                # later as an unexplained HTTP 429. The acquisition layer reports exactly how
+                # many requests it made; nothing here estimates.
                 progress = st.progress(0.0, text="Preparing history...")
+                requests_spent = 0
+                ready_count = 0
                 for i, fx in enumerate(upcoming):
                     progress.progress((i + 1) / max(len(upcoming), 1),
                                       text=f"Preparing {fx['home_team']} vs {fx['away_team']} "
                                            f"({i + 1}/{len(upcoming)})")
-                    pipeline.ensure_history(fx, window=window)
+                    prep = pipeline.ensure_history(fx, window=window)
+                    requests_spent += prep.get("requests", 0)
+                    ready_count += 1 if prep.get("ready") else 0
                     results.append(pipeline.predict_fixture(
                         fx["provider_fixture_id"], window=window, refresh=False,
                         with_explanation=False))
                 progress.empty()
                 st.session_state["card"] = results
+                st.session_state["card_spend"] = {
+                    "fixtures": len(upcoming),
+                    "requests": requests_spent,
+                    "ready": ready_count,
+                }
 
     card = st.session_state.get("card")
     if card is not None:
         predicted = sum(1 for r in card if r.get("ok"))
-        st.caption(f"{predicted} of {len(card)} fixture(s) predicted · model {predictor.MODEL_VERSION}")
+        spend = st.session_state.get("card_spend") or {}
+        line = f"{predicted} of {len(card)} fixture(s) predicted · model {predictor.MODEL_VERSION}"
+        if spend:
+            line += (f" · {spend.get('requests', 0)} API request(s) for "
+                     f"{spend.get('fixtures', 0)} fixture(s)")
+        st.caption(line)
+        if spend and spend.get("ready", 0) < spend.get("fixtures", 0):
+            # Say why a card is short rather than leaving the user to guess. The usual cause
+            # is a league with too few finished matches stored for a scoring baseline.
+            st.info(f"{spend['fixtures'] - spend['ready']} fixture(s) still lack complete "
+                    f"evidence after preparation. Building the card again on the same date "
+                    f"is nearly free: statistics already stored are never re-requested.")
 
         if not card:
             st.info("Nothing to show yet.")
@@ -596,6 +682,12 @@ with tab_day:
                 p = pred["probabilities"]
                 summary = (f"1X2 {pct(p.get('home_win'), 0)} / {pct(p.get('draw'), 0)} / "
                            f"{pct(p.get('away_win'), 0)}")
+                n_ready = len(pred.get("markets_ready") or [])
+                n_all = len(pred.get("market_readiness") or {}) or n_ready
+                if n_ready < n_all:
+                    # Partial coverage is the normal case, so it is stated as a fact rather
+                    # than hidden behind a warning colour.
+                    summary += f" · {n_ready}/{n_all} markets"
             else:
                 summary = "no prediction"
 

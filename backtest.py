@@ -83,6 +83,12 @@ def run(league_id=None, season=None, window=5, limit=300, warmup=5, db_path=None
 
     predictions = []
     skipped = {"no_features": 0, "insufficient": 0}
+    # Per-model scoreboard. Every model is scored on the SAME matches it was able to speak
+    # to, which is what makes the comparison fair - and a model's `n` is recorded so a
+    # model that only ever predicts the easy matches cannot look good by abstaining.
+    per_model = {}
+    disagreements = []
+    blend_rows = []
     for index, fixture in enumerate(rows):
         if index < warmup:
             continue
@@ -98,6 +104,40 @@ def run(league_id=None, season=None, window=5, limit=300, warmup=5, db_path=None
 
         probs = result["probabilities"]
         actual = _outcome(fixture["home_goals"], fixture["away_goals"])
+
+        # Record each independent model's own answer for this match.
+        for name, payload in (result.get("models") or {}).items():
+            mp = payload.get("probabilities") or {}
+            if not all(k in mp for k in ("home_win", "draw", "away_win")):
+                continue
+            entry = per_model.setdefault(name, {"predictions": []})
+            pick = max(("home_win", "draw", "away_win"), key=lambda k: mp[k])
+            p_act = max(min(mp[actual], 1 - 1e-12), 1e-12)
+            entry["predictions"].append({
+                "actual": actual,
+                "predicted": pick,
+                "correct": pick == actual,
+                "p_actual": p_act,
+                "brier": sum((mp[k] - (1.0 if k == actual else 0.0)) ** 2
+                             for k in ("home_win", "draw", "away_win")),
+            })
+
+        # Keep the aligned vectors for the ensemble test: only matches where EVERY model
+        # spoke can be blended, so the blend is scored on exactly that subset.
+        vec = {}
+        for name, payload in (result.get("models") or {}).items():
+            mp = payload.get("probabilities") or {}
+            if all(k in mp for k in ("home_win", "draw", "away_win")):
+                vec[name] = mp
+        if len(vec) >= 2:
+            blend_rows.append({"actual": actual, "models": vec})
+
+        spread = result.get("disagreement") or {}
+        if spread.get("available"):
+            predicted = max(("home_win", "draw", "away_win"), key=lambda k: probs[k])
+            disagreements.append({"level": spread.get("level"),
+                                  "mad": spread.get("mean_absolute_deviation"),
+                                  "correct": predicted == actual})
         predicted = max(("home_win", "draw", "away_win"), key=lambda k: probs[k])
         p_actual = max(min(probs[actual], 1 - 1e-12), 1e-12)   # clamp: ln(0) is -inf
 
@@ -137,8 +177,37 @@ def run(league_id=None, season=None, window=5, limit=300, warmup=5, db_path=None
         return report
 
     n = len(predictions)
+    model_comparison = {}
+    for name, entry in per_model.items():
+        rows_m = entry["predictions"]
+        if not rows_m:
+            continue
+        nm = len(rows_m)
+        model_comparison[name] = {
+            "n": nm,
+            "accuracy": round(sum(r["correct"] for r in rows_m) / nm, 4),
+            "log_loss": round(-sum(math.log(r["p_actual"]) for r in rows_m) / nm, 4),
+            "brier": round(sum(r["brier"] for r in rows_m) / nm, 4),
+        }
+
+    # Which model won, on log loss, among those that spoke to the same matches.
+    best = None
+    if model_comparison:
+        comparable = {k: v for k, v in model_comparison.items()}
+        best = min(comparable, key=lambda k: comparable[k]["log_loss"])
+
+    ensemble_test = _ensemble_test(blend_rows)
+
     report.update({
         "available": True,
+        "model_comparison": model_comparison,
+        "best_model": best,
+        # Whether a blend actually beat the best single model on held-out matches. This flag
+        # is what the engine is allowed to act on - it is evidence, not an assumption that
+        # more models must be better.
+        "ensemble_justified": ensemble_test.get("beats_best_single", False),
+        "ensemble_test": ensemble_test,
+        "disagreement_summary": _disagreement_summary(disagreements),
         "accuracy": round(sum(p["correct"] for p in predictions) / n, 4),
         "log_loss": round(-sum(math.log(p["p_actual"]) for p in predictions) / n, 4),
         "brier": round(sum(p["brier"] for p in predictions) / n, 4),
@@ -147,6 +216,128 @@ def run(league_id=None, season=None, window=5, limit=300, warmup=5, db_path=None
         "by_outcome": _by_outcome(predictions),
     })
     return report
+
+
+def _blend(vectors, weights):
+    """Weighted average of each model's 1X2 vector, renormalised to sum to 1."""
+    total = sum(weights.values()) or 1.0
+    out = {}
+    for key in ("home_win", "draw", "away_win"):
+        out[key] = sum(w * vectors[n][key] for n, w in weights.items()) / total
+    s = sum(out.values()) or 1.0
+    return {k: v / s for k, v in out.items()}
+
+
+def _score(vector, actual):
+    p_actual = max(min(vector[actual], 1 - 1e-12), 1e-12)
+    return -math.log(p_actual)
+
+
+def _ensemble_test(rows):
+    """Is blending the models better than the best single one, out of sample?
+
+    Two blends are tried, both of which are things a person would reasonably propose:
+
+    * equal weights over every model that spoke
+    * equal weights over just the two best single models
+
+    Each is compared with the best single model on the SAME matches, using a paired test
+    on per-match log loss differences. A blend is only endorsed when it wins by a margin
+    that a paired t-style statistic says is unlikely to be noise, because a blend that is
+    merely luckier on this sample is exactly how averaging incompatible models sneaks in.
+    """
+    if len(rows) < 30:
+        return {"available": False,
+                "reason": f"only {len(rows)} match(es) had two or more models - "
+                          f"too few to judge a blend",
+                "beats_best_single": False}
+
+    names = sorted({n for r in rows for n in r["models"]})
+    singles = {}
+    for name in names:
+        subset = [r for r in rows if name in r["models"]]
+        if len(subset) < 30:
+            continue
+        singles[name] = sum(_score(r["models"][name], r["actual"]) for r in subset) / len(subset)
+    if len(singles) < 2:
+        return {"available": False,
+                "reason": "fewer than two models spoke to enough matches",
+                "beats_best_single": False}
+
+    # Only matches where every model spoke, so all candidates see identical fixtures.
+    complete = [r for r in rows if all(n in r["models"] for n in names)]
+    if len(complete) < 30:
+        return {"available": False,
+                "reason": f"only {len(complete)} match(es) had all models - too few",
+                "beats_best_single": False}
+
+    best_single = min(singles, key=lambda k: singles[k])
+    best_single_loss = sum(_score(r["models"][best_single], r["actual"])
+                           for r in complete) / len(complete)
+
+    two_best = sorted(singles, key=lambda k: singles[k])[:2]
+    candidates = {
+        "equal_all": {n: 1.0 for n in names},
+        "equal_two_best": {n: 1.0 for n in two_best},
+    }
+
+    results = {}
+    for label, weights in candidates.items():
+        losses = [_score(_blend(r["models"], weights), r["actual"]) for r in complete]
+        mean = sum(losses) / len(losses)
+        # Paired differences against the best single model on the same matches.
+        diffs = [l - _score(r["models"][best_single], r["actual"])
+                 for l, r in zip(losses, complete)]
+        mean_diff = sum(diffs) / len(diffs)
+        var = sum((d - mean_diff) ** 2 for d in diffs) / max(len(diffs) - 1, 1)
+        se = math.sqrt(var / len(diffs)) if var > 0 else 0.0
+        results[label] = {
+            "weights": weights,
+            "n": len(complete),
+            "log_loss": round(mean, 4),
+            "improvement_vs_best_single": round(-mean_diff, 4),
+            "standard_error": round(se, 4),
+            # Two standard errors is the usual "unlikely to be noise" bar.
+            "significant": bool(se > 0 and -mean_diff > 2 * se),
+        }
+
+    winners = [k for k, v in results.items() if v["significant"]]
+    best_blend = min(results, key=lambda k: results[k]["log_loss"]) if results else None
+
+    return {
+        "available": True,
+        "n_matches": len(complete),
+        "best_single_model": best_single,
+        "best_single_log_loss": round(best_single_loss, 4),
+        "blends": results,
+        "best_blend": best_blend,
+        "beats_best_single": bool(winners),
+        "verdict": (f"{winners[0]} beats {best_single} by more than two standard errors"
+                    if winners else
+                    f"no blend beat {best_single} by a margin beyond noise - "
+                    f"the single model is kept"),
+    }
+
+
+def _disagreement_summary(rows):
+    """Does model disagreement predict being wrong?
+
+    If predictions with high disagreement are less accurate than those with low
+    disagreement, the signal is doing its job and should be surfaced to the user. If they
+    are the same, disagreement is noise and claiming otherwise would be dishonest.
+    """
+    if not rows:
+        return {"available": False, "reason": "no multi-model predictions were scored"}
+    out = {}
+    for level in ("low", "moderate", "high"):
+        subset = [r for r in rows if r["level"] == level and r["correct"] is not None]
+        if subset:
+            out[level] = {
+                "n": len(subset),
+                "accuracy": round(sum(r["correct"] for r in subset) / len(subset), 4),
+            }
+    return {"available": bool(out), "by_level": out,
+            "levels_seen": sorted({r["level"] for r in rows if r["level"]})}
 
 
 def _calibration(predictions, buckets=5):
@@ -217,6 +408,39 @@ def format_report(report):
     for key, row in report["by_outcome"].items():
         lines.append(f"    {key:<10} n={row['n']:<4} correct {row['predicted_correctly']:<3}"
                      f" mean probability {row['mean_prob_for_actual'] * 100:.1f}%")
+
+    # ---- model comparison: which family is actually earning its place ----
+    comparison = report.get("model_comparison") or {}
+    if comparison:
+        lines.append("")
+        lines.append("  model families (scored on the matches each one could speak to):")
+        for name, row in sorted(comparison.items(), key=lambda kv: kv[1]["log_loss"]):
+            mark = "  <- best" if name == report.get("best_model") else ""
+            lines.append(f"    {name:<12} n={row['n']:<4} accuracy {row['accuracy'] * 100:5.1f}%"
+                         f"  log loss {row['log_loss']:.4f}  Brier {row['brier']:.4f}{mark}")
+
+    test = report.get("ensemble_test") or {}
+    if test.get("available"):
+        lines.append("")
+        lines.append(f"  ensemble test on {test['n_matches']} matches where every model spoke:")
+        lines.append(f"    best single: {test['best_single_model']}"
+                     f"  log loss {test['best_single_log_loss']:.4f}")
+        for label, row in (test.get("blends") or {}).items():
+            verdict = "significant" if row["significant"] else "within noise"
+            lines.append(f"    {label:<15} log loss {row['log_loss']:.4f}"
+                         f"  improvement {row['improvement_vs_best_single']:+.4f}"
+                         f" (SE {row['standard_error']:.4f}, {verdict})")
+        lines.append(f"    verdict: {test['verdict']}")
+    elif test.get("reason"):
+        lines.append("")
+        lines.append(f"  ensemble test: not available - {test['reason']}")
+
+    spread = report.get("disagreement_summary") or {}
+    if spread.get("available"):
+        lines.append("")
+        lines.append("  accuracy by how much the models disagreed:")
+        for level, row in (spread.get("by_level") or {}).items():
+            lines.append(f"    {level:<9} n={row['n']:<4} accuracy {row['accuracy'] * 100:5.1f}%")
     return "\n".join(lines)
 
 

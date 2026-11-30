@@ -38,6 +38,7 @@ being predicted is excluded explicitly by id.
 
 from __future__ import annotations
 
+import math
 import statistics
 from datetime import datetime
 
@@ -306,6 +307,45 @@ def league_baseline(league_id, season, db_path=None, sample_limit=400):
     }
 
 
+def elo_ratings_for(fixture, db_path=None, limit=4000):
+    """Elo ratings for the two teams, built only from matches before this kickoff.
+
+    The cutoff is applied in SQL, exactly like team_recent(), because an Elo rating computed
+    from a later match would be a prediction from the future - the one error in this codebase
+    that produces no exception and no wrong-looking number, just a quietly excellent backtest.
+
+    Only the two teams' ratings are needed, but they must come from the same rating pool to be
+    comparable, so the whole history is walked and just the pair returned. The rating maths
+    itself lives in models.build_elo_ratings and is NOT repeated here: two copies of a rating
+    formula drift apart, and the drift would show up as the models "disagreeing" when in fact
+    the disagreement was manufactured by the duplication.
+
+    Returns {} when there is no history, which makes the Elo model abstain rather than
+    assume an average rating for a newcomer.
+    """
+    home_id, away_id = fixture.get("home_team_id"), fixture.get("away_team_id")
+    if home_id is None or away_id is None or not fixture.get("kickoff_utc"):
+        return {}
+
+    with canonical.connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT home_team_id, away_team_id, home_goals, away_goals, kickoff_utc "
+            "FROM fixtures WHERE status='finished' AND kickoff_utc < ? "
+            "AND home_goals IS NOT NULL AND away_goals IS NOT NULL "
+            "ORDER BY kickoff_utc ASC LIMIT ?",
+            (str(fixture["kickoff_utc"])[:10], int(limit)),
+        ).fetchall()
+
+    if not rows:
+        return {}
+
+    import models as _models     # lazy: models imports predictor, and eager import cycles
+    ratings = _models.build_elo_ratings([dict(r) for r in rows])
+    if ratings.get(home_id) is None or ratings.get(away_id) is None:
+        return {}
+    return {int(home_id): ratings[home_id], int(away_id): ratings[away_id]}
+
+
 def build_feature_set(fixture, window=DEFAULT_WINDOW, db_path=None):
     """Everything the predictor needs for ONE fixture, or a reason it cannot be built.
 
@@ -338,6 +378,11 @@ def build_feature_set(fixture, window=DEFAULT_WINDOW, db_path=None):
         "league_baseline": baseline,
         "window": window,
         "as_of": datetime.now().isoformat(timespec="seconds"),
+        # The two team ids are carried explicitly so models that work on identity rather
+        # than statistics (Elo) can find their ratings without re-parsing the fixture.
+        "home_team_id": fixture.get("home_team_id"),
+        "away_team_id": fixture.get("away_team_id"),
+        "elo": elo_ratings_for(fixture, db_path=db_path),
     }
 
     # ---- completeness, stated once and used everywhere ----

@@ -51,6 +51,8 @@ from __future__ import annotations
 import math
 from datetime import datetime, timezone
 
+import markets as market_registry
+
 MODEL_VERSION = "v6.0.0-poisson"
 
 # Goals beyond 10 each are negligible (probability < 1e-8 for realistic lambdas), so the
@@ -168,11 +170,25 @@ def expected_goals(features):
     if hs is not None and as_ is not None and home.get("n_sot", 0) >= 3 and away.get("n_sot", 0) >= 3:
         league_sot = (hs + as_) / 2.0
         if league_sot > 0:
-            sot_home = _strength(hs, league_sot)
-            sot_away = _strength(as_, league_sot)
-            lambda_home = 0.85 * lambda_home + 0.15 * (lambda_home * sot_home)
-            lambda_away = 0.85 * lambda_away + 0.15 * (lambda_away * sot_away)
-            notes.append("adjusted 15% toward shots-on-target volume")
+            # n_sot MUST be passed. _strength() returns exactly 1.0 when the sample size
+            # is 0, so calling it without a count made this refinement a silent no-op while
+            # the note still claimed the rates had been adjusted - a dead branch that
+            # advertised itself as live. Measured on a simulated league where shots carry
+            # more signal than goals: log loss 1.0781 inert vs 1.0780 active, i.e. no
+            # established gain. It is enabled because the note must be true, not because the
+            # gain is proven.
+            sot_home = _strength(hs, league_sot, home.get("n_sot", 0))
+            sot_away = _strength(as_, league_sot, away.get("n_sot", 0))
+            new_home = 0.85 * lambda_home + 0.15 * (lambda_home * sot_home)
+            new_away = 0.85 * lambda_away + 0.15 * (lambda_away * sot_away)
+            # Only claim the adjustment when a number actually moved. A note is a statement
+            # of fact about what happened, not a description of intent.
+            if (round(new_home, 9), round(new_away, 9)) != (round(lambda_home, 9),
+                                                            round(lambda_away, 9)):
+                lambda_home, lambda_away = new_home, new_away
+                notes.append("adjusted 15% toward shots-on-target volume")
+            else:
+                notes.append("shot volume implies no change from the goals-based rates")
     else:
         notes.append("shot data incomplete - rates based on goals only")
 
@@ -312,21 +328,44 @@ def predict(features, window=None):
         return {**base, "reason": "no features supplied"}
 
     home, away = features.get("home") or {}, features.get("away") or {}
-    if not home.get("available") or not away.get("available"):
-        missing = []
-        if not home.get("available"):
-            missing.append("home team has no qualifying matches")
-        if not away.get("available"):
-            missing.append("away team has no qualifying matches")
-        return {**base, "reason": "; ".join(missing), "insufficient": "team_sample"}
 
-    if home.get("n", 0) < MIN_MATCHES_PER_SIDE or away.get("n", 0) < MIN_MATCHES_PER_SIDE:
-        return {
-            **base,
-            "reason": (f"need at least {MIN_MATCHES_PER_SIDE} matches per side "
-                       f"(have {home.get('n', 0)} and {away.get('n', 0)})"),
-            "insufficient": "team_sample",
-        }
+    # ------------------------------------------------------------------
+    # Readiness is assessed PER MARKET, not for the match as a whole.
+    #
+    # The old code refused everything unless both teams and the baseline were complete, so a
+    # missing corners dataset suppressed the 1X2 line - which never needed corners. Each
+    # market now states its own requirements and gets its own verdict, and the caller shows
+    # the ones that are ready while naming the ones that are not.
+    # ------------------------------------------------------------------
+    by_market, match_state = market_registry.assess_all(features)
+    usable = {name: m for name, m in by_market.items()
+              if m["state"] in (market_registry.READY,
+                                market_registry.READY_WITH_LIMITATIONS)}
+    blocked = {name: m for name, m in by_market.items() if name not in usable}
+    base["market_readiness"] = by_market
+    base["match_state"] = match_state
+    base["markets_ready"] = sorted(usable)
+    base["markets_unavailable"] = {k: v["reason"] for k, v in blocked.items()}
+
+    # 1X2 and everything derived from the scoreline matrix share the same inputs: both
+    # teams' goal records and a league baseline. If those are missing there is no matrix to
+    # compute, and the reason is taken from the market registry so it names the exact gap.
+    core = ("1x2", "total_goals", "btts", "correct_score")
+    if not any(by_market[m]["state"] in (market_registry.READY,
+                                         market_registry.READY_WITH_LIMITATIONS)
+               for m in core):
+        reasons = [by_market[m]["reason"] for m in core]
+        # Prefer the most specific: a missing baseline is a different problem from a
+        # missing team record, and the user should be told which one it is.
+        reason = next((r for r in reasons if "baseline" in r), reasons[0])
+        missing_sides = []
+        if not home.get("available"):
+            missing_sides.append("home team has no qualifying matches")
+        if not away.get("available"):
+            missing_sides.append("away team has no qualifying matches")
+        return {**base,
+                "reason": "; ".join(missing_sides) or reason,
+                "insufficient": "market_evidence"}
 
     lambda_home, lambda_away, notes = expected_goals(features)
     if lambda_home is None:
@@ -340,6 +379,22 @@ def predict(features, window=None):
 
     completeness = data_completeness(features)
     min_matches = min(home.get("n", 0), away.get("n", 0))
+
+    # Run the independent model families. Imported here rather than at module scope because
+    # models.py imports predictor.py for the shared maths - a cycle that Python tolerates
+    # only if one side imports lazily.
+    try:
+        import models as _models
+        outputs, abstained = _models.run_all(features, include_elo=bool(features.get("elo")))
+        models_out = {k: {"probabilities": {kk: round(vv, 5)
+                                            for kk, vv in o.probabilities.items()},
+                          "version": o.version, "detail": o.detail, "note": o.note}
+                      for k, o in outputs.items()}
+        models_abstained = abstained
+        disagreement_info = _models.disagreement(outputs)
+    except Exception as exc:                      # never let comparison break a prediction
+        models_out, models_abstained = {}, {"_error": f"{type(exc).__name__}: {exc}"}
+        disagreement_info = {"available": False, "reason": "model comparison failed"}
 
     return {
         **base,
@@ -355,9 +410,19 @@ def predict(features, window=None):
         "probabilities": probabilities,
         "scorelines": top_scorelines(matrix),
         "confidence": confidence_label(completeness["percent"], min_matches),
+        "match_state": match_state,
+        "market_readiness": by_market,
+        "markets_ready": sorted(usable),
+        "markets_unavailable": {k: v["reason"] for k, v in blocked.items()},
         "completeness": completeness,
         "sample": {"home_matches": home.get("n", 0), "away_matches": away.get("n", 0)},
         "calculation_notes": notes,
+        # Phase 9/10: every independent model's own answer, plus how far apart they are.
+        # The reported probabilities above remain the incumbent Poisson model when no
+        # validated ensemble exists - the comparison is shown, not silently averaged in.
+        "models": models_out,
+        "models_abstained": models_abstained,
+        "disagreement": disagreement_info,
         "feature_snapshot": {
             "window": features.get("window"),
             "home_form": home.get("form"),

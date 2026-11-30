@@ -40,7 +40,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # not installed from PyPI, so the requirements check must skip them.
 LOCAL_MODULES = {
     "provider_apifootball", "canonical", "features", "predictor", "explain",
-    "pipeline", "backtest", "validation",
+    "pipeline", "backtest", "validation", "acquisition", "markets", "models",
 }
 
 # Modules retired in v6.0.0. They still exist under legacy/ for reference, but a top-level
@@ -53,6 +53,7 @@ FAILED: list[str] = []
 SHIPPING_FILES = (
     "app.py", "provider_apifootball.py", "canonical.py", "features.py",
     "predictor.py", "explain.py", "pipeline.py", "backtest.py", "validation.py",
+    "acquisition.py", "markets.py", "models.py",
 )
 
 
@@ -143,7 +144,8 @@ def main() -> int:
     # Only the modules the ENGINE actually depends on. pipeline.py is excluded on purpose:
     # it is the one place allowed to call explain.explain() once the numbers are final.
     data_path = ("provider_apifootball.py", "canonical.py", "features.py",
-                 "predictor.py", "backtest.py", "validation.py")
+                 "predictor.py", "backtest.py", "validation.py", "acquisition.py",
+                 "markets.py", "models.py")
     model_endpoints = ("generativelanguage.googleapis.com", "api.groq.com",
                        "api.openai.com", "api.anthropic.com")
     for fname in data_path:
@@ -247,6 +249,8 @@ def main() -> int:
         import predictor  # noqa: F401
         import provider_apifootball  # noqa: F401
         import validation  # noqa: F401
+        import acquisition  # noqa: F401
+        import markets  # noqa: F401
 
         check(predictor.MODEL_VERSION.startswith("v6"),
               f"predictor reports its version ({predictor.MODEL_VERSION})")
@@ -255,6 +259,32 @@ def main() -> int:
         check(callable(provider_apifootball.fixtures_by_date), "provider exposes fixtures_by_date()")
         check(callable(provider_apifootball.fixture_statistics), "provider exposes fixture_statistics()")
         check(callable(pipeline.sync_day), "pipeline exposes sync_day()")
+        check(callable(acquisition.prepare_fixture), "acquisition exposes prepare_fixture()")
+        check(callable(markets.assess_market), "markets exposes assess_market()")
+        check(len(markets.MARKETS) >= 8, f"{len(markets.MARKETS)} markets registered")
+        # Each market must declare its requirements - an empty spec would be a market that
+        # silently claims to need nothing and is therefore always "ready".
+        # ---- the model layer ships too ----
+        import models  # noqa: F401
+        for cap in ("run_all", "ensemble", "disagreement", "build_elo_ratings",
+                    "model_poisson", "model_dixon_coles", "model_elo",
+                    "model_baseline", "spec"):
+            check(callable(getattr(models, cap, None)), f"models exposes {cap}()")
+        check(isinstance(models.ENSEMBLE_VERSION, str) and models.ENSEMBLE_VERSION,
+              f"ensemble version pinned: {getattr(models, 'ENSEMBLE_VERSION', None)}")
+        # The contract that stops an ensemble averaging its way past the evidence.
+        check(models.ensemble({}).get("available") is False,
+              "ensemble() refuses to produce a blend with no evidence")
+
+        for name, spec in markets.MARKETS.items():
+            check(bool(spec.get("required")) or name == "corners",
+                  f"{name}: declares required features")
+            check(isinstance(spec.get("min_matches"), int) and spec["min_matches"] > 0,
+                  f"{name}: declares a minimum sample")
+        check(callable(provider_apifootball.league_fixtures),
+              "provider exposes league_fixtures() - one request for a whole league")
+        check(callable(provider_apifootball.fixtures_by_ids),
+              "provider exposes fixtures_by_ids() - batched statistics retrieval")
         check(callable(pipeline.predict_fixture), "pipeline exposes predict_fixture()")
         check(callable(backtest.run), "backtest exposes run()")
         check(callable(explain.explain), "explain exposes explain()")

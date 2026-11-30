@@ -34,6 +34,18 @@ jobs:
       - name: Pipeline (provider -> store -> features -> prediction)
         run: python tests/test_pipeline.py
 
+      # Market readiness and team fairness: a missing corners dataset must not suppress a
+      # supported 1X2 prediction, and a paired feature must be refused for BOTH sides when
+      # only one team has it.
+      - name: Market readiness and team fairness
+        run: python tests/test_markets.py
+
+      # The four model families, their disagreement measure, and the ensemble gate. The
+      # important assertions here are negative ones: a model with no evidence abstains, and
+      # an ensemble refuses to average models it has not been told to combine.
+      - name: Model families and ensemble gate
+        run: python tests/test_models.py
+
       # Real Streamlit execution: renders every tab and drives the prediction path on a
       # seeded store. Catches runtime errors that a static import check cannot see.
       - name: App smoke test (all tabs)
