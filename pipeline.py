@@ -42,6 +42,7 @@ import explain
 import features
 import predictor
 import provider_apifootball as provider
+import snapshots
 import validation
 
 # How many past matches to pull per team when filling history. 15 covers the largest window
@@ -229,6 +230,31 @@ def predict_fixture(fixture_id, window=features.DEFAULT_WINDOW, db_path=None,
         return out
 
     out["ok"] = True
+
+    # ---- immutable snapshot (Phase 12) ----
+    # Written once per distinct question. A failure here must never lose the prediction, so
+    # it is reported alongside rather than raised - but it is reported, because a snapshot
+    # that silently failed is worse than one that was never attempted.
+    try:
+        status, snapshot = snapshots.store(
+            fixture.get("provider_fixture_id"), feature_set, result, db_path=db_path,
+            provider=fixture.get("provider") or "api-football")
+        out["snapshot_status"] = status
+        if snapshot:
+            out["snapshot_fingerprint"] = snapshot.get("fingerprint")
+            # A re-run producing different numbers for the SAME question is a determinism
+            # failure. Say so loudly instead of quietly adding it to history.
+            if status == "existing":
+                stored_fp = snapshot.get("fingerprint")
+                check = snapshots.verify(fixture.get("provider_fixture_id"), feature_set,
+                                         result, db_path=db_path,
+                                         provider=fixture.get("provider") or "api-football")
+                out["reproducibility"] = check
+                if check.get("status") == "MISMATCH":
+                    out["reproducibility_warning"] = check.get("reason")
+    except Exception as exc:
+        out["snapshot_status"] = "error"
+        out["snapshot_error"] = f"{type(exc).__name__}: {exc}"
 
     # ---- optional explanation (never required, never authoritative) ----
     if with_explanation:

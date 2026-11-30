@@ -128,7 +128,7 @@ Each stage ships with tests and is complete on its own. Nothing is left half-wir
 | **S4** ✅ | Market registry + readiness/abstention (Phases 8, 11) | **Done.** See "Stage 4 result". |
 | **S5** ✅ | Model families: Dixon-Coles, Elo, baseline, validated ensemble (Phase 9) | **Done.** See "Stage 5 result". |
 | **S6** ✅ | Calibration, uncertainty, disagreement (Phase 10) | **Done.** See "Stage 6 result". |
-| **S7** | Snapshots + reproducibility (Phase 12) | Needs stable model outputs |
+| **S7** ✅ | Snapshots + reproducibility (Phase 12) | **Done.** See "Stage 7 result". |
 | **S8** | Backtest extension: per-market, champion/challenger (Phase 13) | Measures everything built above |
 | **S9** | UI: readiness, per-market display, evidence panels (Phase 16) | Last, so it displays settled semantics |
 
@@ -603,3 +603,79 @@ came from.
   and the interface
 * a correction is applied only where held-out testing shows it helps — ✅ and the current
   verdict is *nothing applied*, which the code obeys
+
+---
+
+## Stage 7 result
+
+Audit found something worse than a defect: **no prediction was ever stored.** Every prediction
+was computed on demand and thrown away. Nothing could answer *what did you say, and when?* —
+which is the question every later stage depends on:
+
+* S8's champion/challenger comparison cannot distinguish "the model improved" from "the model
+  changed" if there is no record of what the old model said
+* a user cannot prove they saw 62% last Tuesday
+* the calibration work from S6 measures the *current* model, not the model that made any
+  particular past prediction
+
+### Determinism was already there; it had never been checked
+
+Before building anything, the engine was run twice on identical inputs. Every field was
+identical except `generated_at` — a timestamp, not a number. So "identical inputs produce
+identical numbers" was true but unverified, and now it is a test.
+
+### The fingerprint identifies the question, not the answer
+
+A snapshot's identity is a SHA-256 over the inputs and the model versions. It deliberately
+excludes `generated_at` and any cosmetic field, because a timestamp is not a number and
+including it would make every re-run look like a new prediction. It deliberately includes
+**every version string** that can change output:
+
+| Included | Why |
+|---|---|
+| feature values, full precision | the actual inputs |
+| window | a different window is a different question |
+| `predictor`, `models`, `calibration` versions | a model change with no version bump is invisible otherwise |
+| snapshot format | distinguishes "predates a field" from "corrupt" |
+
+It excludes the output. If two identical questions ever disagree, that is a determinism bug
+worth failing on — not a history worth accumulating.
+
+### Immutability is enforced by the database, not by politeness
+
+Application code is the wrong layer for "history must not change": the guarantee has to survive
+a future caller, a migration script, or a well-meaning cleanup. Two SQLite triggers abort any
+`UPDATE` or `DELETE` on the table:
+
+```
+UPDATE prediction_snapshots ... -> IntegrityError: snapshots are immutable
+DELETE FROM prediction_snapshots ... -> IntegrityError: snapshots are immutable
+```
+
+The test bypasses the module entirely and issues raw SQL, because a guarantee that only holds
+if everyone calls the nice function is a convention, not a guarantee.
+
+### Measured behaviour
+
+| Action | Result |
+|---|---|
+| first store | `created`, one row |
+| identical store again | `existing`, still one row, original `created_at` preserved |
+| different window | `created`, second row — a different question |
+| unavailable prediction | `refused`, nothing written |
+| re-run with same inputs | `MATCH` — reproduced exactly |
+| re-run with one number altered | `MISMATCH`, both values recorded, **not** corrected |
+| raw `UPDATE` / `DELETE` | blocked by the database |
+
+### Interface
+
+A "Prediction record" panel states whether this prediction was recorded, shows the first 16
+characters of the record identity, and — on a second run — confirms that the stored numbers
+reproduced exactly. A mismatch is shown as a warning with both values, never as a correction.
+
+### Gate S7 — met
+
+* re-running a stored snapshot reproduces identical numbers — ✅ asserted field by field,
+  including that only the timestamp may differ
+* history is never overwritten — ✅ enforced by database triggers and tested through raw SQL
+* snapshots support version comparison — ✅ `compare_versions()` selects by model version

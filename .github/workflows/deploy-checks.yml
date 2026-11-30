@@ -40,6 +40,11 @@ jobs:
       - name: Market readiness and team fairness
         run: python tests/test_markets.py
 
+      # Immutable snapshots: identical inputs and model versions reproduce identical numbers,
+      # and the store physically refuses to rewrite history.
+      - name: Snapshots and reproducibility
+        run: python tests/test_snapshots.py
+
       # Calibration: probability, data quality, model uncertainty, disagreement and
       # readiness are reported separately, and a correction is only applied where held-out
       # testing shows it helps.
