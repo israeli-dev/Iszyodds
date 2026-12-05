@@ -789,3 +789,141 @@ Three mutations were applied to confirm the tests bite:
 **No longer partially met.** Nothing about the model changed: `predictor.py`, `models.py`,
 `markets.py`, `eligibility.py`, `calibration.py`, `backtest.py` and `app.py` keep their
 Stage 5 contents, and the defence above means they see exactly the numbers they saw before.
+
+---
+
+# Stage 4 result — Gemini-assisted statistical extraction
+
+## What is verified, and what is not
+
+**This must be read before any claim about Stage 4.** Every test in this stage drives the
+module through an injected transport or through `accept()` directly. This sandbox has no
+`GOOGLE_API_KEY`, no `GEMINI_API_KEY` and cannot reach `generativelanguage.googleapis.com`.
+
+So the following is proven: the gating, the parsing, the allow-list, the data contract, the
+refusal paths, the model fallback, and the guarantee that a missing key cannot affect a
+prediction. What is **not** proven: whether a real Gemini call, given a real page, returns a
+payload this module accepts. That is one untested seam, and it is untested for lack of a
+credential — not for lack of an attempt. The stage report says so rather than implying
+end-to-end confidence it has not earned.
+
+To close it, one command (documented in the module docstring):
+
+    python gemini_extract.py --html tests/fixtures/forebet_team_page.html
+
+## The design: three layers, because a prompt is a request
+
+    THE MODEL MAY ONLY RETURN MEASUREMENTS. EVERY VALUE IS CHECKED BY CODE THAT DID NOT
+    BELIEVE A WORD OF IT. ANYTHING UNRECOGNISED IS DROPPED.
+
+1. **The instruction** — statistics only; omit what the page does not show; JSON only.
+2. **The shape gate** — a forecast key refuses the **whole reply**, before any value is read.
+3. **The data contract** — every surviving value goes through `TeamStatRecord`, so the Stage 3
+   bounds apply (`possession: 0.54` refused, negative corners refused, xG of 60 refused).
+
+Refusing the whole reply rather than filtering the bad key is the deliberate choice. A model
+that attached a prediction to its output demonstrated it does not separate measurement from
+opinion; the rest of its numbers have unknown provenance, and the user would never see which
+records were tainted.
+
+## Two holes found in already-merged code
+
+The extraction tests were written to attack the gate, and they found the gate was narrower
+than it claimed — in `canonical.py`, which every store ingress has depended on since Stage 2.
+
+### Hole 1 — the vocabulary was missing spellings
+
+`FORECAST_MARKERS` contained `probability` but not `probabilities`, `prob_` missed
+`probabilities` too, and `chance` was absent entirely. A site's "Chance" column and a plural
+"Probabilities" block were both **accepted**, stored, and read as data.
+
+Fixed by matching on the stem `probabilit` (covers singular, plural and adverb) and adding
+`chance`. Widening a gate is how real data starts getting refused, so the escape hatch the
+module already had — `FORECAST_ALLOWED`, checked first — was extended with this engine's own
+market names. `double_chance` contains "chance" and is produced by our score matrix; it must
+never be read as somebody else's forecast. All nine market names are asserted to survive.
+
+### Hole 2 — the traversal was asymmetric, and the unguarded side is the common one
+
+`_forecast_paths` refused a forecast key holding a **scalar**, but *recursed into* a forecast
+key holding a dict or list. The reasoning was presumably that a forecast-named dict must be a
+container of statistics. It is the opposite. The most common real shape is a forecast key
+holding the forecast:
+
+```python
+{"probabilities": {"home": 0.5, "draw": 0.3, "away": 0.2}}   # accepted before this stage
+{"tips": [{"home": 0.5}]}                                    # accepted before this stage
+```
+
+Both were passed through whole: the recursion found no forecast-named keys *inside* the dicts
+and reported clean. Scalar forecasts were caught; the shape that actually arrives from a
+predictions endpoint was not. Fixed by refusing any value under a forecast name, whatever its
+type.
+
+**Both holes were silent.** Nothing failed, nothing warned, and no existing test moved —
+because the tests exercised the spellings and the shapes the gate already handled. That is the
+case for testing the gate adversarially rather than testing that it rejects the examples the
+author had in mind.
+
+Mutation-verified:
+
+| Mutation | Result |
+|---|---|
+| restore the recursive descent into forecast dicts | **caught** (2 failures) |
+| remove the plural/chance widening | **caught** (5 failures) |
+
+## The engine runs without it — demonstrated, not asserted
+
+The assignment requires the system to run when Gemini is unavailable. That is a claim about the
+engine with this module switched off, so the test builds a real store, predicts a fixture with
+no key present, then asks the extractor and predicts again:
+
+```
+prediction            ok: True
+1X2                   home 0.4217 / draw 0.2270 / away 0.3514
+markets issued        1x2, btts, double_chance, total_goals
+explanation           None
+extraction            ok: False, "no GOOGLE_API_KEY configured"
+prediction after      byte-identical
+```
+
+And structurally: `predictor.py`, `features.py`, `models.py`, `markets.py` and `backtest.py`
+contain no reference to `gemini_extract` at all, so there is no import path by which an absent
+extractor could reach the numeric code.
+
+## Provenance: the source is the page, not the model
+
+Extracted records are stored with `source = "gemini-extracted"`. The model transcribed; it did
+not observe. Recording `"gemini"` would misattribute a measurement to a tool that cannot
+measure anything, and the distinction matters when judging whether a number is trustworthy.
+
+## Gate S4
+
+* Gemini returns validated JSON only — ✅ two gates (shape, then `TeamStatRecord`)
+* Gemini never predicts — ✅ refused by name, whole reply, mutation-tested
+* Gemini does not calculate predictions — ✅ no numeric module references it
+* failure never blocks a prediction — ✅ demonstrated end to end
+* no invented statistics — ✅ allow-list plus contract bounds; drops are reported with reasons
+* **live behaviour** — ✗ **not verified.** No credential, no network. Stated, not implied.
+
+## Test results — 15/15 suites green
+
+| Suite | Checks | Change |
+|---|---|---|
+| `test_gemini_extract` | **105** | new |
+| `test_no_forecast_contamination` | **82** | 64 → 82 (the two holes) |
+| `test_features` | 68 | — |
+| `test_providers` | 117 | — |
+| `test_data_schema` | 75 | — |
+| `test_promotion` | 93 | — |
+| `test_snapshots` | 59 | — |
+| `test_calibration` | 75 | — |
+| `test_eligibility` | 70 | — |
+| `test_evidence` | 86 | — |
+| `test_models` | 67 | — |
+| deploy, pipeline, markets, app | all | — |
+
+`predictor.py`, `features.py`, `models.py`, `markets.py`, `eligibility.py`, `calibration.py`,
+`backtest.py`, `app.py` and `legacy/` are untouched. The only numeric-adjacent change is the
+widened forecast gate, which is strictly more refusing than before and is proven not to catch
+the engine's own vocabulary.

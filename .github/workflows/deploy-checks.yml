@@ -40,6 +40,11 @@ jobs:
       - name: Market readiness and team fairness
         run: python tests/test_markets.py
 
+      # Gemini-assisted extraction: the forecast gate, the allow-list and the
+      # never-blocks-a-prediction guarantee.
+      - name: Gemini statistical extraction
+        run: python tests/test_gemini_extract.py
+
       # Recency weighting and opponent adjustment, including the walk-forward comparison
       # that decides whether either is an improvement rather than a preference.
       - name: Feature weighting and opponent adjustment

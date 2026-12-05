@@ -39,7 +39,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # Modules that live IN THIS REPOSITORY. They are imported like third-party packages but are
 # not installed from PyPI, so the requirements check must skip them.
 LOCAL_MODULES = {
-    "provider_apifootball", "canonical", "features", "predictor", "explain",
+    "provider_apifootball", "canonical", "features", "gemini_extract", "predictor", "explain",
     "pipeline", "backtest", "validation", "acquisition", "markets", "models",
     "evidence", "eligibility", "calibration", "snapshots", "promotion", "no_forecast_contamination", "data_schema", "providers",
     "data_schema", "providers", "test_providers", "features",
@@ -276,6 +276,16 @@ def main() -> int:
         # The rule that stops a language model relabelling its own output as verified.
         check(evidence.is_usable(evidence.CONFLICTED) is False,
               "a conflicted value can never be used as model input")
+
+        # ---- Gemini extraction must not be able to predict, or to block a prediction ----
+        import gemini_extract as _gx
+        check(_gx.spec()["predicts"] is False,
+              "the extraction contract declares that it does not predict")
+        check(not (_gx.gate_payload({"statistics": [], "prediction": "2-1"})["ok"]),
+              "a reply carrying a forecast is refused before it reaches the store")
+        _no_key_outcome = _gx.extract_statistics("<html/>", {})
+        check(_no_key_outcome.ok is False,
+              "extraction without a key fails closed instead of raising")
 
         # ---- recency and opponent adjustment ----
         import features as _features
