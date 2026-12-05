@@ -73,6 +73,12 @@ class FakeProvider:
     def fixtures_by_date(self, date_str, league_ids=None, **k):
         self.calls["by_date"] += 1
         out = [real.map_fixture(r) for r in self.rows if r["fixture"]["date"][:10] == date_str]
+        # Honour the league filter. The real client sends `league=` and the API applies it,
+        # so a fake that silently ignored it would hide a caller that never filters - and
+        # would return other competitions' fixtures as if they were this league's.
+        if league_ids:
+            wanted = {str(i) for i in league_ids}
+            out = [f for f in out if str(f.get("league_id")) in wanted]
         return out, ""
 
     def fixtures_by_id(self, fid):

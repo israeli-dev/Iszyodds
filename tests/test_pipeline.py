@@ -80,7 +80,6 @@ class FakeProvider:
         self.rate_limited = False
         self.stats_missing_for = {9001}      # one historical match with no statistics
         self.fixtures = {}
-        self.baseline_days = None            # date -> rows, for baseline backfill tests
 
     def add(self, row):
         self.fixtures[row["fixture"]["id"]] = row
@@ -88,10 +87,6 @@ class FakeProvider:
     # --- client surface used by pipeline.py ---
     def fixtures_by_date(self, date_str, league_ids=None, **_):
         self.calls += 1
-        if self.baseline_days is not None:
-            # Baseline backfill: hand back the stored league matches dated to the day asked for.
-            if date_str in self.baseline_days:
-                return [provider.map_fixture(r) for r in self.baseline_days[date_str]], ""
         if self.rate_limited:
             return None, "daily request quota exhausted (HTTP 429)"
         if self.fail_next:
@@ -204,20 +199,26 @@ def seed_league(fake, home_id, away_id, home_name, away_name):
     for d, (hg, ag) in zip(day, [(0, 1), (1, 1), (0, 3), (2, 0), (1, 2)]):
         fid += 1
         fake.add(_fixture(fid, 7002, away_id, "Filler United", away_name, d, "FT", hg, ag))
-    # league baseline sample (20 matches is the minimum the feature module accepts),
-    # spread over four recent days so sync_league_baseline() can find them.
-    from datetime import datetime, timedelta, timezone
-    fake.baseline_days = {}
-    for day_offset in range(1, 5):
-        day = (datetime.now(timezone.utc) - timedelta(days=day_offset)).date().isoformat()
-        rows = []
-        for i in range(6):
-            fid += 1
-            row = _fixture(fid, 7100 + i, 7200 + i, f"L{i}", f"M{i}",
-                           f"{day}T18:00:00+00:00", "FT", 1 + (i + day_offset) % 3, (i + day_offset) % 2)
-            rows.append(row)
-            fake.add(row)
-        fake.baseline_days[day] = rows
+    # League baseline sample: 20 matches is the minimum the feature module accepts.
+    #
+    # These are added as ORDINARY fixtures, dated in the past, and found by
+    # `league_fixtures()` - which is what `acquisition.build_league_baseline()` actually
+    # calls. This block previously did two harmful things:
+    #
+    #   1. It dated them relative to `datetime.now()`. Once the wall clock reached
+    #      2026-12-01, one "past" day collided with the date the test syncs, and the
+    #      baseline fixtures were returned as that day's fixtures. The suite passed or
+    #      failed depending on the calendar.
+    #   2. It registered those dates in `fixtures_by_date`'s `baseline_days` hook, a
+    #      day-walking shortcut that no longer exists - the baseline is one
+    #      `league_fixtures` request now. Dead code that still changed behaviour.
+    #
+    # Fixed dates, in the past, no date hook: the test can no longer depend on today.
+    for i in range(20):
+        fid += 1
+        fake.add(_fixture(fid, 7300 + i, 7400 + i, f"L{i}", f"M{i}",
+                          f"2026-09-{i + 1:02d}T18:00:00+00:00", "FT",
+                          1 + i % 3, i % 2))
     return fid
 
 

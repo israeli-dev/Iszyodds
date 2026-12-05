@@ -41,7 +41,7 @@ ROOT = Path(__file__).resolve().parent.parent
 LOCAL_MODULES = {
     "provider_apifootball", "canonical", "features", "predictor", "explain",
     "pipeline", "backtest", "validation", "acquisition", "markets", "models",
-    "evidence", "eligibility", "calibration", "snapshots", "promotion",
+    "evidence", "eligibility", "calibration", "snapshots", "promotion", "no_forecast_contamination",
 }
 
 # Modules retired in v6.0.0. They still exist under legacy/ for reference, but a top-level
@@ -275,6 +275,18 @@ def main() -> int:
         # The rule that stops a language model relabelling its own output as verified.
         check(evidence.is_usable(evidence.CONFLICTED) is False,
               "a conflicted value can never be used as model input")
+
+        # ---- the forecast perimeter ----
+        # An external site may supply statistics; it may never supply a prediction. The
+        # vocabulary lives in canonical.py so there is one copy of it.
+        check(callable(getattr(canonical, "reject_forecast_fields", None)),
+              "canonical exposes the forecast gate")
+        check(canonical.reject_forecast_fields({"prediction": "Home win"})["ok"] is False,
+              "a forecast field is refused")
+        check(canonical.reject_forecast_fields({"home_goals": 2})["ok"] is True,
+              "a goal count is not refused")
+        check(canonical.reject_forecast_fields({"expected_goals": 1.7})["ok"] is True,
+              "expected goals is a statistic, not a forecast")
 
         # ---- champion/challenger promotion, with rollback ----
         import promotion

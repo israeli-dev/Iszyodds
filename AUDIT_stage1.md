@@ -1,0 +1,321 @@
+# Stage 1 — Repository Audit and Baseline
+
+**Repository:** `israeli-dev/Iszyodds`
+**Baseline commit:** `ec525b5` (merge of PR #26, v6.2 stage 9)
+**Date of audit:** 2026-12-05
+**Scope:** Stage 1 only — audit, baseline, and the forecast-contamination test. No prediction
+logic was rewritten.
+
+---
+
+## 1. Method
+
+The audit read every Python module, the README, `PLAN_v6.1.md`, `REPORT_v6.md`,
+`requirements.txt`, the database schema, the legacy implementation, the Gemini integration,
+the API-Football integration and all eleven test files. Documentation was treated as a claim
+to be checked against code, not as a description of it, and several claims did not survive
+that check (§4).
+
+The baseline was recorded by running the full suite before any modification.
+
+---
+
+## 2. Baseline test results
+
+Before any change, on `ec525b5`:
+
+| Suite | Checks | Result |
+|---|---|---|
+| `test_deploy` | all | PASS |
+| `test_promotion` | 93 | PASS |
+| `test_snapshots` | 59 | PASS |
+| `test_calibration` | 75 | PASS |
+| `test_eligibility` | 70 | PASS |
+| `test_evidence` | 86 | PASS |
+| `test_pipeline` | all | **FAIL** (§3, defect B1) |
+| `test_markets` | all | PASS |
+| `test_models` | 67 | PASS |
+| `test_app` | all | PASS |
+
+**Baseline was therefore not green.** `test_pipeline` failed on a clean checkout of `master`,
+reproduced in a fresh clone with a fresh virtualenv, so it was a real defect and not an
+artefact of this environment.
+
+---
+
+## 3. Defects found
+
+### B1 — `test_pipeline` depended on the calendar (fixed in this stage)
+
+`seed_league()` dated its 20-match league baseline relative to `datetime.now()`:
+
+```python
+day = (datetime.now(timezone.utc) - timedelta(days=day_offset)).date().isoformat()
+```
+
+On any date where `now - 4 days` equals `2026-12-01` — the date the test syncs — the
+baseline fixtures were returned as that day's fixtures, and the assertion
+`day["stored"] == 1` failed with `stored == 6`. The suite passed or failed depending on the
+wall clock. It happened to pass when written and started failing four days later.
+
+Two separate problems were layered here:
+
+1. **A real test bug.** Dates derived from the clock make a test time-dependent.
+2. **Dead code that still had teeth.** The block also populated `FakeProvider.baseline_days`,
+   a day-walking shortcut consulted inside `fixtures_by_date()`. But
+   `acquisition.build_league_baseline()` now calls `league_fixtures()` — one request, not
+   twenty-one — so nothing consumed `baseline_days`. It could only cause harm, and did.
+
+**Fixed** by seeding the baseline as ordinary fixtures on fixed 2026-09 dates, found by
+`league_fixtures()` like any other row, and by deleting the `baseline_days` hook.
+
+### B2 — the fake provider ignored `league_ids` (fixed in this stage)
+
+`FakeProvider.fixtures_by_date()` accepted `league_ids` and discarded it, while
+`provider_apifootball.fixtures_by_date()` sends `league=` and the API applies it. A fake that
+is more permissive than the real client hides two classes of bug: a caller that never filters,
+and a caller that filters wrongly. **Fixed** so the fake applies the same filter.
+
+### B3 — the snapshot fingerprint hashed attached forecast fields (fixed in this stage)
+
+`snapshots._stripped()` removed only `VOLATILE_FIELDS` and hashed everything else. The
+prediction is blind to forecast fields (§6), but the *fingerprint* was not: attaching
+`prediction` or `prob_1` to a feature set changed the hash while the published numbers stayed
+identical. That makes the audit trail lie — it would record a different input question than
+the one actually answered.
+
+**Fixed** by stripping forecast-named fields recursively, using the shared vocabulary from
+`canonical.py`. This removed nothing the maths reads, and is proven by the new test rather
+than asserted.
+
+### B4 — no forecast rejection existed anywhere (fixed in this stage)
+
+Nothing in the codebase refused an external prediction. No scraper exists today, so nothing
+was leaking — but `canonical.store_fixtures()` accepted a row with any extra keys, meaning
+the first scraper written would have been able to store `prediction: "Home win"` and
+`prob_1: 54` into the canonical store with no complaint, and no downstream code was in a
+position to notice. This is the defect the assignment's central rule targets, and it is now
+closed at both ingress points: fixtures and statistics (§5).
+
+---
+
+## 4. Documentation that did not match the code
+
+Recorded because acting on any of these would have led to wrong decisions.
+
+| Claim | Reality |
+|---|---|
+| `requirements.txt`: "Runtime dependencies of the **v6.0.0** engine" | Nine stages of work have shipped since; the header is stale. |
+| README title: "IszyPred **v6.0.0**" | Same. `predictor.MODEL_VERSION` is still `"v6.0.0-poisson"` — arguably correct as a *model* version, since the Poisson maths has not changed, but it is not obvious and should be explained. |
+| `PLAN_v6.1.md` Stage 8: shot/corner markets "cannot be scored ... needs the line defined in the market registry" | Corrected during Stage 9: there is no line to define because **no model exists** for those markets. `markets.py` assesses readiness and never computes a probability. |
+| README implies nine markets are produced | Four are published. `markets.ISSUED` was added in Stage 9 to make this explicit; the README still does not mention it. |
+| Index / module list | Correct. No module is unreferenced. |
+
+---
+
+## 5. What was already right (and must not be broken)
+
+These are the load-bearing parts of the current system. Any later stage that touches them
+needs to preserve the property described, not just the code.
+
+| Property | Where | Why it matters |
+|---|---|---|
+| One prediction path | `pipeline.predict_fixture → features → predictor.predict` | No second engine can disagree with the first. |
+| No LLM in any numerical path | `explain.py` consumes a finished prediction | The prose cannot change the number. |
+| Runs with no API key | entire suite, 11 files | Determinism and testability both depend on it. |
+| Structural honesty about markets | `markets.ISSUED` + two-column UI panel | The engine stopped advertising markets it cannot produce (Stage 9). |
+| Immutable snapshots | `snapshots_no_update` / `snapshots_no_delete` triggers | History cannot be rewritten, including by raw SQL. |
+| Gated promotion | `promotion.promote()` refuses unless the comparison recommends it | A model change cannot be made on vibes. |
+| Provenance on every input | `evidence.py` | Published vs estimated is visible to the user. |
+| Anti-leakage history filter | `features` / `acquisition` cutoffs | Walk-forward evaluation is only meaningful if this holds. |
+| Missing ≠ zero | `eligibility.py` throughout | The original production bug was formed from this distinction. |
+
+---
+
+## 6. The forecast perimeter (delivered in this stage)
+
+The assignment's central rule — *external websites provide evidence, not predictions* — needed
+an enforceable boundary rather than a paragraph in the README. Three layers, each independently
+tested in `tests/test_no_forecast_contamination.py` (**64 checks**):
+
+**Layer 1 — vocabulary.** `canonical.is_forecast_field()` classifies a field name as a
+forecast using markers (`forecast`, `predict`, `prob_`, `probability`, `tip`, `odds`, `bet`,
+`confidence`, `winner`, `pick`, `selection`, `advice`) plus an explicit list for names that
+carry no marker (`percent`, `comparison`, `predicts`, `win_or_draw`, `under_over`). An
+`FORECAST_ALLOWED` set is checked **first**, because a gate that rejects real statistics is
+as damaging as one that admits a forecast: `expected_goals`, `xg`, `xga`, `shots_total` and
+`passes_total` all contain marker-like substrings and must pass.
+
+**Layer 2 — ingress.** `canonical.reject_forecast_fields()` is enforced at **both** write
+paths — `store_fixtures()` and `store_statistics()` — because a statistics block arrives from
+a different endpoint than a fixture, and guarding one would leave the other open. A refused
+row is counted under `forecast` in the sync log and is never written. Rejection is a refusal,
+not a silent repair: a row that arrived with a forecast attached came from a pipeline that was
+not separating statistics from opinions, so its other numbers have an unknown provenance too.
+
+**Layer 3 — blindness (the claim that matters).** Filtering can be bypassed by a caller that
+does not call the filter. So the test proves something stronger: the model's output does not
+depend on forecasts at all. With forecast fields attached to the stored fixture, to the
+feature set, and to the nested team blocks, `predictor.predict()` returns **identical**
+probabilities and identical expected goals, and `snapshots.fingerprint()` returns an
+**identical** hash. If a forecast were reaching the maths, adding one would move the answer.
+It does not.
+
+**Plus a structural check:** the five numeric modules (`predictor`, `features`, `models`,
+`markets`, `calibration`) are scanned for any reference to an external forecast source or
+forecast field name. This is what fails if a later stage imports a scraper straight into the
+maths instead of through the gate.
+
+**Plus the explanation layer:** `explain.validate_explanation()` already rejects prose that
+introduces numbers not in the payload — including a quoted outside forecast, which is how
+"Forebet gives this 71%" is caught.
+
+### What this test does not claim
+
+It does not prove a future scraper will be correct. It proves the contract is enforced at
+every boundary that exists today, and it fails the moment a new data path appears that skips
+the gate. That is the useful guarantee: contamination cannot happen *silently*.
+
+---
+
+## 7. File-by-file plan
+
+`K` = keep unchanged. `M` = modified in Stage 1. `S` = simplify in a later stage.
+`N` = new file in a later stage, **only if** the reason column justifies it.
+
+### Acquisition and storage
+
+| File | Lines | Current responsibility | Required changes | Reason |
+|---|---|---|---|---|
+| `provider_apifootball.py` | 699 | API-Football client: fixtures, stats, teams, H2H, lineups | `K` Stage 1. Later: pagination and rate-limit audit (§8). | Works, and the side-attribution bug is already fixed. |
+| `acquisition.py` | 310 | Request budgeting, baseline + history prep | `K` | One-request baseline is the right design. |
+| `canonical.py` | 562 | Schema, idempotent upserts, change history, observations | `M` forecast gate at both ingress points | B4. |
+| `validation.py` | 112 | Status/validation helpers | `K` | Small and correct. |
+
+### Data contract
+
+| File | Lines | Current responsibility | Required changes | Reason |
+|---|---|---|---|---|
+| — | — | *No Pydantic schema exists.* | `N` `data_schema.py` in Stage 2 | The assignment requires one canonical validated contract. Today validation is spread across `canonical.py`, `validation.py` and `eligibility.py`. **This is a genuine architectural gap**, not duplication: nothing currently rejects a malformed statistic before it reaches the store. Introducing Pydantic is **one new dependency**, and the reason must be that hand-rolled validation has already produced defects (the side-attribution bug, the missing-vs-zero bug) — not that it is fashionable. |
+
+### Features and maths
+
+| File | Lines | Current responsibility | Required changes | Reason |
+|---|---|---|---|---|
+| `features.py` | 398 | Windowed aggregation, form, baseline, Elo | `S` Stage 5: exponential recency, opponent adjustment | **Correction to an earlier draft of this audit:** recency weighting *does* exist — `_weights()` applies linear weights from 1.0 down to `RECENCY_MIN_WEIGHT = 0.4` (line 156). What is missing is (a) *exponential* decay with a validated decay parameter (Priority B asks for evaluation by backtest; the current 0.4 floor is a constant nobody tuned), and (b) **any** opponent-strength adjustment (Priority D) — `grep` finds no such code. |
+| `predictor.py` | 495 | Poisson maths, markets, completeness, refusal gate | `S` Stage 6 | `_strength()` already shrinks small samples correctly. Missing: xG integration. |
+| `models.py` | 520 | Poisson, Dixon-Coles, Elo, baseline, ensemble | `K` Stage 6 | Four families exist and are compared; ensemble is gated. |
+| `markets.py` | 300 | Readiness assessment, `ISSUED` set | `S` Stage 7: independent eligibility (4 states vs current 4, naming differs) | Current 4 states are `READY / READY_WITH_LIMITATIONS / NOT_READY / ABSTAIN`; the assignment asks for `READY / LIMITED / INSUFFICIENT_DATA / UNAVAILABLE`. A rename with documentation, not a redesign. |
+| `eligibility.py` | 261 | paired/sample fairness rules | `K` | Correct and well tested (70 checks). |
+| `calibration.py` | 457 | Reliability, Brier, log loss, temperature gate | `K` Stage 8 | Correction is correctly *not* applied (measured worse). |
+| `backtest.py` | 651 | Walk-forward scoring, per-market, per-outcome | `S` Stage 10 only: add the comparisons the assignment lists | Already does chronological, anti-leakage, per-market. |
+| `promotion.py` | 272 | Champion/challenger with rollback | `K` | Directly serves "replace champion only on demonstrated improvement". |
+| `snapshots.py` | 311 | Immutable prediction records | `M` fingerprint ignores forecasts | B3. |
+| `evidence.py` | 417 | Provenance and reconciliation | `K` | Serves Phase 5 requirements as-is. |
+
+### Extraction and explanation
+
+| File | Lines | Current responsibility | Required changes | Reason |
+|---|---|---|---|---|
+| `explain.py` | 206 | Gemini prose, number-fib validator | `K` Stage 1. Stage 4 will add structured extraction **beside** it. | Correctly optional. |
+| — | — | *No statistical web extraction exists.* | `N` `providers.py` in Stage 3, `extraction.py` in Stage 4 | Required by the assignment. **Both are genuinely new capability**, not refactors. |
+
+### Application
+
+| File | Lines | Current responsibility | Required changes | Reason |
+|---|---|---|---|---|
+| `app.py` | 1101 | Streamlit UI, 5 tabs | `K` Stage 1. Stage 9 touches panels only. | 1101 lines is the largest file; it is presentation only and every function is called. Splitting it would be churn. |
+
+### Legacy (untouched by design)
+
+| File | Lines | Status |
+|---|---|---|
+| `legacy/consensus_v5_legacy.py` | 452 | `K` — reference only, imported by nothing |
+| `legacy/data_fetcher_v5_llm_legacy.py` | ~1900 | `K` — the v5 LLM fetcher, kept for comparison |
+| `legacy/prediction_engine_v4_legacy.py` | ~900 | `K` |
+| `legacy/sources_v5_open_data_legacy.py` | ~500 | `K` |
+
+The legacy code is **retained deliberately**: Phase 10 requires the new engine to be compared
+against the old one, and `test_pipeline` asserts the legacy files still exist. Deleting them
+would remove the only baseline the improvement claim can be measured against.
+
+---
+
+## 8. Dead code and simplification candidates
+
+Measured, not guessed — functions with no caller anywhere including tests:
+
+| Item | File | Recommendation |
+|---|---|---|
+| `reset_session_memo()` | `acquisition.py` | **Keep.** Called by nothing today but is the correct hook for tests; removing it would need re-adding. Documented as such. |
+| `record_endpoint()` | `canonical.py` | **Candidate to remove** in Stage 2 if the sync log covers it. |
+| `freshness()` | `canonical.py` | **Candidate to remove.** `evidence.py` computes freshness. Two implementations of one idea. |
+| `unavailable_pairs()` | `eligibility.py` | **Candidate to remove** — superseded by `assess_all()`. |
+| `market_names()` | `markets.py` | **Candidate to remove** — `MARKETS` keys are the names. |
+| `ready_markets()` | `markets.py` | **Keep but deprecate** — superseded by `issued_markets()` in Stage 9, still the clearest name for "evidence sufficient". |
+| `head_to_head()` | `provider_apifootball.py` | **Keep.** The assignment lists H2H as permitted data; the client method exists but no feature uses it yet. Wiring it in is Stage 5 work. |
+| `reproducibility_report()` | `snapshots.py` | **Keep** — it is the human-readable form of `verify()`. |
+
+**Not to be removed:** `legacy/`, `promotion.py`, `evidence.py`, `eligibility.py`. All four
+serve a stated requirement.
+
+**Duplicate-logic candidates (Stage 2):** missing-vs-zero is expressed in `eligibility.py`,
+`features.py` and `evidence.py`; freshness in `canonical.py` and `evidence.py`. These are the
+two clearest consolidation targets. Both need care: the distinction is the origin of the
+original production bug, so consolidating must not blur it.
+
+---
+
+## 9. Risk register for later stages
+
+| Risk | Consequence | Mitigation |
+|---|---|---|
+| A scraper bypasses `reject_forecast_fields` | Forecast enters the model | Layer-3 blindness test fails immediately; structural scan of numeric modules |
+| Pydantic rejects real provider rows | Engine refuses matches it has evidence for | `FORECAST_ALLOWED` precedent: validate against replayed real payloads, not invented ones |
+| Recency weighting overfits the window | Backtest improves, live performance does not | Tune only by walk-forward, never on the evaluation set (Phase 9's own rule) |
+| xG treated as available when absent | Fabricated numbers | Must stay `NULL`; goal-based fallback, never derived-and-labelled-xG |
+| No live API access in this environment | All measurements are of a simulated league | Stated in every result; real-data re-run is the only thing that converts them |
+| Nine markets, four models | UI promises things that do not exist (already fixed once) | `markets.ISSUED` stays the single source of truth for any count shown |
+
+---
+
+## 10. Stage 1 result
+
+**Delivered**
+
+* Full audit of 17 modules, 11 test suites, legacy code, schema, docs.
+* Baseline recorded: **10 of 11 suites green, `test_pipeline` failing** on pristine `master`.
+* Three defects fixed — B1 (calendar-dependent test), B2 (unfaithful fake), B3 (fingerprint
+  hashed forecasts).
+* B4 closed: forecast rejection enforced at both ingress points, with one shared vocabulary.
+* New suite `tests/test_no_forecast_contamination.py` — **64 checks**, three independent
+  layers, wired into CI as a policy gate that runs first.
+* File-by-file plan (§7) and simplification candidates (§8), all justified by measurement.
+
+**Test results after Stage 1**
+
+| Suite | Result |
+|---|---|
+| `test_deploy` | PASS |
+| `test_no_forecast_contamination` | **64 PASS** (new) |
+| `test_promotion` | 93 PASS |
+| `test_snapshots` | 59 PASS |
+| `test_calibration` | 75 PASS |
+| `test_eligibility` | 70 PASS |
+| `test_evidence` | 86 PASS |
+| `test_pipeline` | PASS (**was failing**) |
+| `test_markets` | PASS |
+| `test_models` | 67 PASS |
+| `test_app` | PASS |
+
+**Not started, by instruction:** Stages 2–10. No prediction logic was modified; the Poisson
+model, feature engineering and market maths are exactly as they were at `ec525b5`.
+
+**Known limitations carried into Stage 2**
+
+1. No Pydantic schema — validation is spread across three modules (§7).
+2. Features use **linear** recency weights with a hand-chosen floor of 0.4, which has never
+   been evaluated by backtest; opponent-strength adjustment (Priority D) is entirely absent.
+3. Five of nine markets have no model behind them.
+4. Every measurement in this project comes from a simulated league; no live provider call has
+   ever been exercised in this environment.

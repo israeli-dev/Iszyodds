@@ -60,6 +60,12 @@ SNAPSHOT_FORMAT = "v6.2-snapshot-1"
 VOLATILE_FIELDS = ("generated_at", "as_of", "snapshot_id", "stored_at")
 
 
+try:
+    import canonical as _forecast_gate          # one vocabulary, defined in canonical.py
+except Exception:                               # pragma: no cover - import-cycle guard
+    _forecast_gate = None
+
+
 def _canonical_json(value):
     """Stable JSON: sorted keys, no whitespace, so equal data always hashes equally."""
     return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
@@ -84,11 +90,30 @@ def model_versions():
     }
 
 
-def _stripped(feature_set):
-    """The feature set with volatile fields removed, at full precision."""
+def _stripped(feature_set, _depth=0):
+    """The feature set with volatile fields removed, at full precision.
+
+    Also removes any external FORECAST field, recursively. The prediction must not depend on
+    a forecast, so the record of what was asked must not either: if a future extraction stage
+    attaches a site's prediction to the feature set, the fingerprint would change while the
+    published numbers did not - and a fingerprint that tracks the forecast is an audit trail
+    that lies about what the answer was based on.
+
+    Numeric modules never read these keys, so this removes a record of something unused
+    rather than anything the maths sees. The invariant is tested directly: attaching forecast
+    fields must not change `fingerprint()`.
+    """
     if not isinstance(feature_set, dict):
         return {}
-    return {k: v for k, v in feature_set.items() if k not in VOLATILE_FIELDS}
+    _is_forecast = getattr(_forecast_gate, "is_forecast_field", None)
+    out = {}
+    for key, value in feature_set.items():
+        if key in VOLATILE_FIELDS:
+            continue
+        if _is_forecast is not None and _is_forecast(key):
+            continue
+        out[key] = _stripped(value, _depth + 1) if isinstance(value, dict) else value
+    return out
 
 
 def fingerprint(feature_set, versions=None):

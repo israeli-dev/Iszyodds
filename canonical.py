@@ -313,19 +313,115 @@ def upsert_fixture(conn, fixture):
     return "updated" if changed else "unchanged"
 
 
+# ---------------------------------------------------------------------------
+# Forecast rejection - the boundary that stops an opinion being stored as a fact
+# ---------------------------------------------------------------------------
+#
+# Iszyodds takes STATISTICS from outside sources and never PREDICTIONS. The distinction has
+# to be enforced at the point where data enters, not trusted to the politeness of a scraper,
+# for one reason: a forecast that reaches the store is indistinguishable from a statistic by
+# the time the model sees it. "Home win, 54%" written into a column is a number, and numbers
+# get summed.
+#
+# Forbet and sites like it publish both kinds of content in the same table - a row of results
+# beside a row of tips and probability percentages. A wide extractor will return both. This
+# gate is what refuses the second kind, and it refuses rather than repairs: silently dropping
+# a field teaches nobody that the source was asked the wrong question.
+
+#: Field names that mark a FORECAST rather than a measurement.
+#:
+#: Matching is by substring on the lower-cased name, because a payload cannot hide what it
+#: is called. `confidence` belongs here: a site's "prediction confidence" describes its
+#: forecast, not the football.
+FORECAST_MARKERS = ("forecast", "predict", "prob_", "probability", "tip", "odds", "bet",
+                    "confidence", "winner", "pick", "selection", "advice")
+
+#: Exact names that are forecasts even though they carry no marker.
+FORECAST_EXACT = frozenset({
+    "percent", "comparison", "predicts", "win_or_draw", "under_over",
+    "expected_result", "value_bet",
+})
+
+#: Names that contain a marker but are legitimate measurements. Checked FIRST, because a
+#: gate that rejects real data is as damaging as one that admits a forecast - it would make
+#: the engine refuse matches it has full evidence for.
+FORECAST_ALLOWED = frozenset({
+    "expected_goals", "expected_goals_against", "xg", "xga", "npxg", "xg_per_game",
+    "xga_per_game", "shots_total", "shots_on_target", "shots_off_target",
+    "shots_inside_box", "shots_outside_box", "shots_blocked", "passes_total",
+    "passes_accurate", "passes_pct", "possession", "corners", "fouls", "offsides",
+    "yellow_cards", "red_cards", "saves", "goals", "home_goals", "away_goals",
+    "home_goals_ht", "away_goals_ht", "elapsed", "season", "league_id",
+})
+
+
+def is_forecast_field(name):
+    """Is this field name an external prediction rather than a football statistic?"""
+    if not isinstance(name, str):
+        return False
+    lowered = name.strip().lower()
+    if lowered in FORECAST_ALLOWED:
+        return False
+    if lowered in FORECAST_EXACT:
+        return True
+    return any(marker in lowered for marker in FORECAST_MARKERS)
+
+
+def _forecast_paths(node, path=""):
+    """Every dotted path in a nested structure whose key is a forecast."""
+    found = []
+    if isinstance(node, dict):
+        for key, value in node.items():
+            here = f"{path}.{key}" if path else str(key)
+            if is_forecast_field(key) and not isinstance(value, (dict, list)):
+                found.append(here)
+            elif is_forecast_field(key) and value in ({}, [], None, ""):
+                found.append(here)
+            else:
+                found.extend(_forecast_paths(value, here))
+    elif isinstance(node, (list, tuple)):
+        for index, value in enumerate(node):
+            found.extend(_forecast_paths(value, f"{path}[{index}]"))
+    return found
+
+
+def reject_forecast_fields(payload):
+    """Refuse a row or statistics block that carries an external forecast.
+
+    Returns `{"ok": bool, "rejected": [paths]}`. Callers are expected to drop the whole row
+    rather than the offending key: a row that arrived with a forecast attached was produced
+    by a pipeline that was not distinguishing statistics from predictions, so the rest of its
+    numbers have an unknown provenance too.
+    """
+    rejected = _forecast_paths(payload)
+    return {"ok": not rejected, "rejected": rejected}
+
+
 def store_fixtures(fixtures, kind="fixtures", db_path=None):
-    """Store many fixtures in one transaction. Returns a per-outcome count."""
-    counts = {"inserted": 0, "updated": 0, "unchanged": 0, "conflict": 0}
+    """Store many fixtures in one transaction. Returns a per-outcome count.
+
+    Any fixture carrying an external forecast is refused outright and counted under
+    `forecast`: a row that arrived with a prediction attached came from a pipeline that was
+    not separating statistics from opinions, so its other numbers cannot be trusted either.
+    """
+    counts = {"inserted": 0, "updated": 0, "unchanged": 0, "conflict": 0, "forecast": 0}
+    refused = []
     with connect(db_path) as conn:
         for fixture in fixtures:
             if not fixture.get("provider_fixture_id"):
                 continue                      # no id -> not storable, and not guessable
+            gate = reject_forecast_fields(fixture)
+            if not gate["ok"]:
+                counts["forecast"] += 1
+                refused.append({"fixture": fixture.get("provider_fixture_id"),
+                                "rejected": gate["rejected"]})
+                continue
             counts[upsert_fixture(conn, fixture)] += 1
         conn.execute(
             "INSERT INTO sync_log (started_at, finished_at, kind, requested, stored, ok, note) "
             "VALUES (?,?,?,?,?,?,?)",
             (utc_now(), utc_now(), kind, len(fixtures), counts["inserted"] + counts["updated"],
-             1, json.dumps(counts)),
+             1, json.dumps({**counts, "refused": refused} if refused else counts)),
         )
     return counts
 
@@ -409,8 +505,16 @@ def record_endpoint(provider, endpoint, kind="fixtures", note="", db_path=None):
 
 
 def store_statistics(fixture_id, stats_by_side, provider="api-football", db_path=None):
-    """Store per-match statistics for one fixture (idempotent)."""
+    """Store per-match statistics for one fixture (idempotent).
+
+    A statistics block carrying a forecast is refused. This is a separate ingress from
+    store_fixtures because it arrives from a different endpoint - checking only one of them
+    would leave the other open.
+    """
     if not stats_by_side:
+        return 0
+    gate = reject_forecast_fields(stats_by_side)
+    if not gate["ok"]:
         return 0
     stored = 0
     with connect(db_path) as conn:
