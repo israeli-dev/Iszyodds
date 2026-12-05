@@ -380,7 +380,77 @@ def main():
     check(away_record.get("opponent_id") == 1,
           "from either side, the opponent is the other team")
 
-    section("12. regressions")
+    section("12. the record is the validated contract, not a look-alike dict")
+
+    # The Gate S2 hole: features.py built its own dicts, so `MatchRecord` was a schema nothing
+    # in production constructed. A contract only one test file knows about is not a contract.
+    import data_schema
+
+    fx = {"provider_fixture_id": "5001", "kickoff_utc": "2026-01-01T15:00:00+00:00",
+          "home_team_id": 1, "away_team_id": 2, "home_goals": 2, "away_goals": 0}
+    stats = {"home": {"shots_total": 14, "shots_on_target": 6, "possession": 61,
+                      "corners": 7, "yellow_cards": 1, "red_cards": 0},
+             "away": {"shots_total": 8, "shots_on_target": 2, "possession": 39,
+                      "corners": 2, "yellow_cards": 2, "red_cards": 1}}
+
+    rec = features.match_record(fx, 1, stats)
+
+    # Re-validating the dict the engine produces must succeed, which is what proves the dict
+    # has the contract's shape rather than merely looking similar.
+    ok, model = data_schema.validate_match_record({
+        "fixture_id": rec["fixture_id"], "team_id": rec["team_id"],
+        "opponent_id": rec["opponent_id"], "kickoff_utc": rec["kickoff_utc"],
+        "home_or_away": rec["venue"], "goals_scored": rec["goals_for"],
+        "goals_conceded": rec["goals_against"], "shots": rec["shots"],
+        "shots_on_target": rec["shots_on_target"], "corners": rec["corners"],
+        "cards": rec["cards"],
+        "shots_conceded": rec["shots_conceded"],
+        "shots_on_target_conceded": rec["shots_on_target_conceded"],
+        "possession": rec["possession"], "possession_opponent": rec["possession_conceded"],
+    })
+    check(ok, "a record the engine built re-validates against the contract")
+
+    check(rec["venue"] == "home" and model.home_or_away == "home",
+          "the engine and the contract agree on which side this was")
+    check(rec["goals_for"] == 2 and model.goals_scored == 2,
+          "the engine and the contract agree on goals scored")
+    # The defensive view must survive the round trip, or the refactor silently deletes a
+    # feature that predictor.py consumes.
+    check(rec["shots_conceded"] == 8,
+          f"shots conceded are carried, not dropped ({rec['shots_conceded']})")
+    check(rec["shots_on_target_conceded"] == 2,
+          "shots on target conceded are carried too")
+    check(rec["possession_conceded"] == 39,
+          f"opponent possession is carried ({rec['possession_conceded']})")
+    check(rec["cards"] == 1, "cards sum yellow + red across the two published columns")
+
+    # The contract must reject what the engine must never emit. 0-1 possession is the classic
+    # silent bug: it sits inside 0-100 and reads as 0.54% for the rest of the pipeline.
+    bad_fixture = dict(fx, provider_fixture_id="5002")
+    raised = False
+    try:
+        features.match_record(bad_fixture, 1, {"home": {"possession": 0.54}})
+    except Exception:
+        raised = True
+    check(raised, "a 0-1 possession value is refused at the record boundary, not stored")
+
+    # A negative count is not a shot total.
+    raised = False
+    try:
+        features.match_record(bad_fixture, 1, {"home": {"corners": -3}})
+    except Exception:
+        raised = True
+    check(raised, "a negative corner count is refused at the record boundary")
+
+    # Scores are still rendered for humans without the float's ".0".
+    fx2 = dict(fx, provider_fixture_id="5003", home_goals=0, away_goals=2)
+    check(features.match_record(fx2, 1, {})["goals_for"] == 0,
+          "a genuine zero is still zero after validation")
+    zero_block = features.aggregate([features.match_record(fx2, 1, {})])
+    check(zero_block["goals_for_per_game"] == 0,
+          "and it aggregates to a real average of zero, not to missing")
+
+    section("13. regressions")
     check(features._weights(5, scheme="linear")[-1] == features.RECENCY_MIN_WEIGHT,
           "the historical linear floor is unchanged")
     check(features.OPPONENT_ADJUSTMENT_STRENGTH == 0.0,

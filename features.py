@@ -43,6 +43,7 @@ import statistics
 from datetime import datetime
 
 import canonical
+import data_schema
 
 # The windows the spec asks for. A window is only computed when enough matches exist.
 SUPPORTED_WINDOWS = (5, 6, 10, 15)
@@ -157,14 +158,43 @@ def _pct(numerator, denominator):
 
 # ---------- one match, one team ----------
 
+#: The labels the engine's records carry, and the ONE place the rename happens.
+#:
+#: `data_schema.MatchRecord` speaks the assignment's Phase-5 vocabulary (goals_scored,
+#: goals_conceded, home_or_away, shots_conceded). Every aggregate, every history entry and the
+#: Streamlit app speak this engine's vocabulary (goals_for, goals_against, venue). Both views
+#: are produced from one validated object below, so they cannot drift - but the mapping lives
+#: here, in one function, instead of being implied by whatever keys a dict happened to have.
+_ENGINE_NAMES = {
+    "goals_scored": "goals_for",
+    "goals_conceded": "goals_against",
+    "home_or_away": "venue",
+    # The contract names the opponent's possession share for what it is; the engine has always
+    # called the same number `possession_conceded`. Kept under its historical name because a
+    # rename here would look like a tidy-up and behave like removing a field from every record.
+    "possession_opponent": "possession_conceded",
+}
+
+
 def match_record(fixture, team_id, stats_by_side=None):
     """Extract one team's contribution from one finished fixture.
 
-    Returns a dict of raw per-match numbers (None where unpublished). `stats_by_side` is
-    optional: results work without statistics, which is what lets the app still compute
-    form (goals/results) when a provider has no shot data for an older match.
+    Returns a dict of raw per-match numbers (None where unpublished). The numbers come from a
+    validated `data_schema.MatchRecord`, so a record that reaches `aggregate()` has passed the
+    same contract as every other boundary in the system - not a hand-built dict that happens to
+    have the right keys. `stats_by_side` is optional: results work without statistics, which is
+    what lets the app still compute form (goals/results) when a provider has no shot data for
+    an older match.
+
+    Returns None when the fixture has no score to describe, which is the only case where a
+    record cannot be built at all.
     """
     is_home = fixture.get("home_team_id") == team_id
+    # A kickoff is part of the record's identity: "before this match" is the anti-leakage
+    # cutoff, and a record without one cannot be ordered against anything. Refuse it here with
+    # a reason rather than letting the contract fail on a bare string-type error.
+    if not fixture.get("kickoff_utc"):
+        return None
     gf = fixture.get("home_goals") if is_home else fixture.get("away_goals")
     ga = fixture.get("away_goals") if is_home else fixture.get("home_goals")
     if gf is None or ga is None:
@@ -174,36 +204,42 @@ def match_record(fixture, team_id, stats_by_side=None):
     stats = (stats_by_side or {}).get(side) or {}
     opp_stats = (stats_by_side or {}).get("away" if is_home else "home") or {}
 
-    return {
-        "fixture_id": fixture.get("provider_fixture_id"),
-        "kickoff_utc": fixture.get("kickoff_utc"),
-        "venue": side,
+    validated = data_schema.MatchRecord(
+        fixture_id=fixture.get("provider_fixture_id"),
+        team_id=team_id,
         # WHO the opponent was. Required by the opponent-strength adjustment, and its absence
         # was silent: the adjustment found nothing to key on, reported "no opponent has a
         # large enough sample", and passed every record through unadjusted. Without this the
         # feature is a no-op that looks like it is working.
-        "opponent_id": (fixture.get("away_team_id") if is_home
-                        else fixture.get("home_team_id")),
-        "team_id": team_id,
-        "goals_for": gf,
-        "goals_against": ga,
+        opponent_id=(fixture.get("away_team_id") if is_home
+                     else fixture.get("home_team_id")),
+        kickoff_utc=fixture.get("kickoff_utc"),
+        home_or_away=side,
+        goals_scored=gf,
+        goals_conceded=ga,
+        shots=stats.get("shots_total"),
+        shots_on_target=stats.get("shots_on_target"),
+        possession=stats.get("possession"),
+        corners=stats.get("corners"),
+        cards=_sum_optional(stats.get("yellow_cards"), stats.get("red_cards")),
+        # ---- what the OPPONENT produced against them (defensive view) ----
+        shots_conceded=opp_stats.get("shots_total"),
+        shots_on_target_conceded=opp_stats.get("shots_on_target"),
+        possession_opponent=opp_stats.get("possession"),
+    )
+
+    record = {}
+    for field_name, model_value in validated.model_dump().items():
+        record[_ENGINE_NAMES.get(field_name, field_name)] = model_value
+    record.update({
         "points": 3 if gf > ga else (1 if gf == ga else 0),
         "win": gf > ga,
         "draw": gf == ga,
         "loss": gf < ga,
         "clean_sheet": ga == 0,
         "failed_to_score": gf == 0,
-        # ---- attacking detail (None when the provider published nothing) ----
-        "shots": stats.get("shots_total"),
-        "shots_on_target": stats.get("shots_on_target"),
-        "possession": stats.get("possession"),
-        "corners": stats.get("corners"),
-        # ---- what the OPPONENT produced against them (defensive view) ----
-        "shots_conceded": opp_stats.get("shots_total"),
-        "shots_on_target_conceded": opp_stats.get("shots_on_target"),
-        "possession_conceded": opp_stats.get("possession"),
-        "cards": _sum_optional(stats.get("yellow_cards"), stats.get("red_cards")),
-    }
+    })
+    return record
 
 
 def _sum_optional(*values):
@@ -292,6 +328,22 @@ def aggregate(records, label=""):
 
 def _rounded(value):
     return None if value is None else round(value, 3)
+
+
+def _goal_text(value):
+    """Render a goal count for display, without a spurious decimal point.
+
+    The contract stores goals as floats (a published statistic can be fractional and the
+    schema must not reject it), but "0.0-2.0" is not how anybody reads a football score. Only
+    integral values are collapsed, so a genuinely fractional value would still show its digits
+    rather than being silently rounded.
+    """
+    if value is None:
+        return "-"
+    text = repr(float(value))
+    # Drop only the syntactic ".0" that the float storage adds. An adjusted (fractional) rate
+    # keeps every digit it had, so this cannot quietly round a number a caller is reading.
+    return text[:-2] if text.endswith(".0") else text
 
 
 def form_string(records, n=5):
@@ -483,7 +535,8 @@ def team_features(team_id, venue, before, window=DEFAULT_WINDOW, league_id=None,
         "requested_window": window,
         "form": form_string(records, n=5),
         "matches": [{"fixture_id": r["fixture_id"], "date": (r["kickoff_utc"] or "")[:10],
-                     "score": f"{r['goals_for']}-{r['goals_against']}"} for r in records],
+                     "score": f"{_goal_text(r['goals_for'])}-"
+                              f"{_goal_text(r['goals_against'])}"} for r in records],
         # Minimum sample the Poisson model will accept. Below this we still return the
         # numbers (they are real), but mark them insufficient so the caller can say so.
         "sufficient_sample": len(records) >= 3,
