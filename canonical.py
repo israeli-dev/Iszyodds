@@ -29,6 +29,10 @@ THE RULES THIS MODULE ENFORCES (Phase 3)
 from __future__ import annotations
 
 import json
+
+# Structural validation. Imported at module scope because data_schema imports nothing from
+# canonical - there is no cycle, only a one-way dependency from the store to the contract.
+import data_schema
 import pathlib
 import sqlite3
 from contextlib import contextmanager
@@ -404,7 +408,8 @@ def store_fixtures(fixtures, kind="fixtures", db_path=None):
     `forecast`: a row that arrived with a prediction attached came from a pipeline that was
     not separating statistics from opinions, so its other numbers cannot be trusted either.
     """
-    counts = {"inserted": 0, "updated": 0, "unchanged": 0, "conflict": 0, "forecast": 0}
+    counts = {"inserted": 0, "updated": 0, "unchanged": 0, "conflict": 0, "forecast": 0,
+              "invalid": 0}
     refused = []
     with connect(db_path) as conn:
         for fixture in fixtures:
@@ -415,6 +420,16 @@ def store_fixtures(fixtures, kind="fixtures", db_path=None):
                 counts["forecast"] += 1
                 refused.append({"fixture": fixture.get("provider_fixture_id"),
                                 "rejected": gate["rejected"]})
+                continue
+            # Second gate, different question: is this row *coherent*? The forecast check
+            # asks "is this an opinion"; this asks "is this a football match". A row can
+            # pass the first and fail the second - a naive timestamp, a team playing
+            # itself, shots on target exceeding total shots.
+            shape_ok, _model, shape_error = data_schema.validate_fixture(fixture)
+            if not shape_ok:
+                counts["invalid"] += 1
+                refused.append({"fixture": fixture.get("provider_fixture_id"),
+                                "invalid": shape_error})
                 continue
             counts[upsert_fixture(conn, fixture)] += 1
         conn.execute(
@@ -515,6 +530,9 @@ def store_statistics(fixture_id, stats_by_side, provider="api-football", db_path
         return 0
     gate = reject_forecast_fields(stats_by_side)
     if not gate["ok"]:
+        return 0
+    shape_ok, _models, _error = data_schema.validate_statistics(stats_by_side)
+    if not shape_ok:
         return 0
     stored = 0
     with connect(db_path) as conn:
@@ -650,7 +668,15 @@ def summary(db_path=None):
 
 
 def freshness(provider_fixture_id, max_age_minutes=30, provider="api-football", db_path=None):
-    """Is this fixture's stored copy recent enough to trust? Returns (bool, message)."""
+    """Is this fixture's stored copy recent enough to trust? Returns (bool, message).
+
+    PROGRAMMATIC staleness, keyed on a threshold. Distinct from the PRESENTATIONAL age the UI
+    shows (`app.relative_age`, formatted for a human: "3 hours ago"). An earlier note in this
+    codebase implied the two were duplicate implementations of one idea; they are not, and
+    consolidating them would either put a 30-minute threshold into a label or a human string
+    into a boolean. `test_data_schema` pins both behaviours so the distinction cannot drift
+    into drift-by-accident.
+    """
     row = get_fixture(provider_fixture_id, provider, db_path)
     if not row:
         return False, "fixture not stored"

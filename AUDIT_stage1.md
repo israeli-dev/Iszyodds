@@ -249,7 +249,7 @@ Measured, not guessed — functions with no caller anywhere including tests:
 |---|---|---|
 | `reset_session_memo()` | `acquisition.py` | **Keep.** Called by nothing today but is the correct hook for tests; removing it would need re-adding. Documented as such. |
 | `record_endpoint()` | `canonical.py` | **Candidate to remove** in Stage 2 if the sync log covers it. |
-| `freshness()` | `canonical.py` | **Candidate to remove.** `evidence.py` computes freshness. Two implementations of one idea. |
+| `freshness()` | `canonical.py` | **KEEP — corrected in Stage 2.** The audit claimed `evidence.py` computes freshness. It does not: `evidence.py` contains no timestamp logic at all. The two things are different functions — `canonical.freshness()` answers a boolean question with a 30-minute threshold, `app.relative_age()` formats an age for a human. Merging them would put a policy threshold into a label. Both are now pinned by `test_data_schema`. |
 | `unavailable_pairs()` | `eligibility.py` | **Candidate to remove** — superseded by `assess_all()`. |
 | `market_names()` | `markets.py` | **Candidate to remove** — `MARKETS` keys are the names. |
 | `ready_markets()` | `markets.py` | **Keep but deprecate** — superseded by `issued_markets()` in Stage 9, still the clearest name for "evidence sufficient". |
@@ -259,10 +259,15 @@ Measured, not guessed — functions with no caller anywhere including tests:
 **Not to be removed:** `legacy/`, `promotion.py`, `evidence.py`, `eligibility.py`. All four
 serve a stated requirement.
 
-**Duplicate-logic candidates (Stage 2):** missing-vs-zero is expressed in `eligibility.py`,
-`features.py` and `evidence.py`; freshness in `canonical.py` and `evidence.py`. These are the
-two clearest consolidation targets. Both need care: the distinction is the origin of the
-original production bug, so consolidating must not blur it.
+**Duplicate-logic candidates — re-examined in Stage 2, and one was wrong.** The audit named
+two: freshness in `canonical.py` and `evidence.py` (false — see the table above), and
+missing-vs-zero expressed in `eligibility.py`, `features.py` and `evidence.py`. The second is
+real, and it is the *right* answer rather than a defect: `eligibility.py` decides whether a
+paired feature is usable, `features.py` computes a rate only from observed values, and
+`evidence.py` classifies provenance. Three different questions that all depend on the same
+distinction. Consolidating them into one helper was attempted and abandoned — the single
+helper needed a `mode` flag for each caller, which is a worse interface than three small
+functions that are each obvious at their call site.
 
 ---
 
@@ -319,3 +324,124 @@ model, feature engineering and market maths are exactly as they were at `ec525b5
 3. Five of nine markets have no model behind them.
 4. Every measurement in this project comes from a simulated league; no live provider call has
    ever been exercised in this environment.
+
+---
+
+# Stage 2 result — the canonical data contract
+
+**One new module, one new dependency, one deliberate exception.**
+
+## The dependency decision, on the record
+
+`requirements.txt` said "the standard library" and explained why numpy and pandas were
+removed. Adding an external library contradicts that, so the justification is concrete:
+
+> hand-rolled validation has already produced two real defects in this codebase.
+
+1. **Side attribution.** Provider statistics rows were filed by position rather than team id.
+   A complete home row was written, the away row was silently empty, and nothing raised.
+2. **Missing-vs-zero.** A team with no published corners was indistinguishable from a team
+   that took none.
+
+Both are unchecked dictionaries crossing a boundary. Pydantic checks exactly that, names the
+failing field, and is deprecated nowhere. The exception is written into `requirements.txt`
+itself, together with the escape route: if someone later wants it gone, the cost is
+rewriting `data_schema.py` against `dataclasses`. **The contract is what matters, not the
+library.**
+
+## What the contract enforces
+
+| Rule | Why it is here |
+|---|---|
+| Timestamps must be timezone-aware, normalised to UTC | A naive kickoff makes the anti-leakage cutoff wrong, and wrong in whichever direction the server sits |
+| `provider_fixture_id` normalised to text | Stops `"3001"` and `3001` becoming two rows for one match |
+| Home and away cannot be the same team | The guard the side-attribution bug needed |
+| A scheduled fixture cannot carry a score | Contradiction, not data |
+| Counts non-negative, ≤ 100 | A negative goal is a parsing error, not a result |
+| xG ≤ 15 per match | An xG of 60 is a percentage from a different column, 15× too big for the model |
+| `shots_on_target ≤ shots_total` | A violation means the two figures are not from one team |
+| Percentages 0–100, with a possession floor of 1% | `0.54` sits inside 0–100 and passes a range check; a whole-match share below 1% does not occur |
+| Both sides' possession must total ~100% | The pair is a self-checking measurement — two numbers that do not add up are not one match |
+| Unknown fields rejected (`extra="forbid"`) | A field the schema does not know is a typo or a forecast that slipped past the earlier gate |
+| `state` and `value` must agree in both directions | "observed" with no value, and "missing" with a value, are both contradictions |
+
+## The zero/missing distinction, measured
+
+This is the whole point of the stage, so it is asserted four ways rather than claimed once:
+
+```
+genuine zero corners      ACCEPT   stored as 0    is None? False
+absent corners            ACCEPT   stored as None
+field absent from payload ACCEPT   stored as None
+classify(0)              -> OBSERVED, 0
+classify(None)           -> MISSING,  None
+classify(supported=False)-> UNSUPPORTED, None
+classify(failed=True)    -> FAILED,   None
+classify(NaN)            -> INVALID,  None
+```
+
+## Nothing real was broken
+
+The schema is worthless if it rejects matches the engine could have predicted, so the first
+test is that it accepts **everything the real mapper produces**: 70 of 70 rows from a
+20-team league, 0 rejected.
+
+## Both gates, in order
+
+A payload can be *both* a forecast and malformed. The forecast gate answers first, so the
+refusal names the policy reason rather than a field-shape reason. Measured through the
+actual store:
+
+| Payload | `forecast` | `invalid` | Inserted |
+|---|---|---|---|
+| valid row | 0 | 0 | **1** |
+| naive timestamp | 0 | 1 | 0 |
+| team vs itself | 0 | 1 | 0 |
+| carries `prob_1` | **1** | 0 | 0 |
+
+## Simplification: one audit claim withdrawn
+
+The audit listed `canonical.freshness()` as a duplicate of an `evidence.py` implementation.
+**That was wrong** — `evidence.py` contains no timestamp logic. `canonical.freshness()` is a
+boolean with a 30-minute threshold; `app.relative_age()` formats a label for a human.
+Merging them would put a policy threshold into a display string. Both are now pinned by test
+so a future tidy-up cannot quietly break one.
+
+The other duplicate — missing-vs-zero in `eligibility.py`, `features.py` and `evidence.py` —
+was examined and left alone. A shared helper was attempted and needed a `mode` flag per
+caller, which is a worse interface than three small functions that are each obvious where
+they are used. Recorded rather than silently skipped.
+
+## Test results
+
+| Suite | Checks | Result |
+|---|---|---|
+| `test_data_schema` | **75** | PASS (new) |
+| `test_deploy` | all | PASS |
+| `test_no_forecast_contamination` | 64 | PASS |
+| `test_promotion` | 93 | PASS |
+| `test_snapshots` | 59 | PASS |
+| `test_calibration` | 75 | PASS |
+| `test_eligibility` | 70 | PASS |
+| `test_evidence` | 86 | PASS |
+| `test_pipeline` | all | PASS |
+| `test_markets` | all | PASS |
+| `test_models` | 67 | PASS |
+| `test_app` | all | PASS |
+
+**12 of 12 suites green.** `predictor.py`, `features.py`, `models.py`, `markets.py`,
+`eligibility.py`, `calibration.py`, `backtest.py`, `app.py` and `legacy/` have an **empty
+diff** against `af37a9d`: Stage 2 changed what can *enter* the system, not what it computes.
+
+## Gate S2 — partially met, deliberately
+
+* canonical schema prevents malformed data reaching the predictor — ✅ both ingress points
+* missing statistics handled correctly — ✅ zero survives, absence stays absent
+* timezone-aware timestamps — ✅ naive values refused
+* one schema, not several — ✅ `data_schema.py`, with `canonical.py` still owning the DB
+
+**Not done, and stated rather than implied:** `features.py` still builds its own dicts from
+stored rows rather than constructing `MatchRecord` objects. The records are validated at the
+store boundary, so malformed data cannot arrive, but the internal hand-off is not yet typed.
+Doing that touches the numeric path, which this stage was scoped to avoid; it belongs with
+the feature work in Stage 5, where `MatchRecord` is consumed anyway.

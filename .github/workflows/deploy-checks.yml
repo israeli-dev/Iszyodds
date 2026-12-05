@@ -40,6 +40,11 @@ jobs:
       - name: Market readiness and team fairness
         run: python tests/test_markets.py
 
+      # The canonical data contract. Every provider row and statistics block passes through
+      # it before storage, so a malformed value cannot reach the predictor.
+      - name: Canonical data contract
+        run: python tests/test_data_schema.py
+
       # The contamination perimeter. Runs first because it is a policy gate, not a feature:
       # if an external forecast can reach the model, nothing downstream is worth measuring.
       - name: No forecast contamination

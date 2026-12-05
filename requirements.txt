@@ -9,3 +9,15 @@
 # unused weight.
 streamlit>=1.30
 requests>=2.28
+
+# pydantic - the canonical data contract (data_schema.py).
+#
+# This is a deliberate EXCEPTION to the note above. numpy and pandas went because a
+# closed-form Poisson calculation does not need them. This one earns its place differently:
+# hand-rolled validation has already produced two real defects in this codebase (statistics
+# attributed to the wrong side; a missing value indistinguishable from a genuine zero), and
+# both were unchecked dictionaries crossing a boundary. A library that checks shape, reports
+# which field failed, and has been tested by more people than will ever read these files is
+# worth one dependency. If someone later wants it gone, the cost is data_schema.py rewritten
+# against dataclasses - the contract, not the library, is the thing that matters.
+pydantic>=2.6
