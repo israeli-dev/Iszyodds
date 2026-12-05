@@ -34,13 +34,12 @@ Endpoints used here: /status, /fixtures, /fixtures/statistics, /teams, /fixtures
 
 from __future__ import annotations
 
-import os
-import pathlib
-import re
 import time
 from datetime import date, datetime, timedelta, timezone
 
 import requests
+
+import config
 
 # ---------- configuration ----------
 API_BASE = "https://v3.football.api-sports.io"
@@ -76,27 +75,17 @@ _QUOTA = {
 
 
 def api_key():
-    """Read the key from Streamlit secrets, then env, then secrets.toml text.
+    """The provider key, resolved by `config` (env > secrets.toml > Streamlit).
 
     Never commit a key. A key in git is a published key.
+
+    This used to do its own lookup with a regex over the secrets file, which had two problems:
+    it duplicated the precedence rules in a second place, and the regex could not tell a
+    commented-out line from a live one - so a stale key above the real key won, and the failure
+    surfaced as an unexplained 401 from the provider.
     """
-    key = None
-    try:
-        import streamlit as st
-        key = st.secrets.get("API_FOOTBALL_KEY")
-    except Exception:
-        pass
-    key = key or os.getenv("API_FOOTBALL_KEY")
-    if not key:
-        try:
-            p = pathlib.Path(".streamlit/secrets.toml")
-            if p.exists():
-                m = re.search(r'API_FOOTBALL_KEY\s*=\s*"([^"]+)"', p.read_text())
-                if m:
-                    key = m.group(1)
-        except Exception:
-            pass
-    return (key or "").strip() or None
+    key = config.api_football_key()
+    return key or None
 
 
 def quota_status():

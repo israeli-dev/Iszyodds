@@ -56,6 +56,7 @@ import pipeline
 import predictor
 import provider_apifootball as provider
 import validation
+import config
 from explain import gemini_key
 
 st.set_page_config(page_title="IszyPred", page_icon="⚽", layout="wide")
@@ -186,8 +187,16 @@ with st.sidebar:
              "prediction is final before the model is called. Off by default.",
     )
     if want_explanation:
-        st.caption("Gemini key: " + ("found" if gemini_key() else "not configured - "
-                                     "summaries will simply be skipped"))
+        # Say WHERE the key came from, because "not configured" plus a key the user is sure they
+        # set is the most common support question this app can have. config.describe() reports
+        # presence and source and never the value.
+        _cfg = config.describe()
+        if _cfg["gemini_key_present"]:
+            st.caption(f"Gemini key: found ({_cfg['gemini_key_source']}) · "
+                       f"{_cfg['models_configured']} model(s) configured")
+        else:
+            st.caption("Gemini key: not configured - summaries will simply be skipped. "
+                       "Predictions do not need it.")
 
     st.divider()
     with st.expander("Store maintenance"):

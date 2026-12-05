@@ -927,3 +927,137 @@ measure anything, and the distinction matters when judging whether a number is t
 `backtest.py`, `app.py` and `legacy/` are untouched. The only numeric-adjacent change is the
 widened forecast gate, which is strictly more refusing than before and is proven not to catch
 the engine's own vocabulary.
+
+---
+
+# Configuration and credentials — making the key actually work
+
+Requested: the app must work once a Google/Gemini key is set, without any secret in the
+repository. `secrets.toml` is git-ignored and a template is committed; that part was already
+correct. What was NOT correct is what happened *after* a key was set.
+
+## Three defects, all of which only appear once a key exists
+
+This is the reason the previous stage passed every test and would still have failed for a
+user: none of these can show up in an environment with no credential.
+
+### 1. The `secrets.toml` parser could not tell a comment from a setting
+
+`explain.py` and `provider_apifootball.py` each hand-rolled
+`re.search(r'KEY\s*=\s*"([^"]+)"')`. Against a realistic file:
+
+```toml
+# GOOGLE_API_KEY = "commented-out-old-key"
+GOOGLE_API_KEY = "AIzaTheRealKey"
+```
+
+the regex returned **`commented-out-old-key`**. A stale key left commented out above the live
+one wins, and the failure surfaces as an HTTP 401 with no hint about why. The parser also
+truncated any key containing an escaped character, because `[^"]+` knew nothing about escaping.
+
+Replaced with `tomllib` (stdlib since 3.11), which is the actual TOML parser. There was never a
+reason to approximate it.
+
+### 2. Streamlit silently overwrote the real environment variable
+
+**This is the worst of the three and it was in merged code.** Streamlit loads
+`.streamlit/secrets.toml` INTO `os.environ` the first time `st.secrets` is read, overwriting
+any same-named variable the process already had. Reproduced against master:
+
+```
+real env var at start: AIzaFromEnvironment
+explain.gemini_key() : AIzaRealKey_With-Dash      <- the FILE's value
+os.environ now       : AIzaRealKey_With-Dash      <- the env var has been replaced
+```
+
+So a container, a CI job, or a Streamlit Cloud deployment that set `GOOGLE_API_KEY` properly
+would have it **silently replaced** by whatever a git-ignored local file happened to contain.
+In a deployment the file does not exist, so this mostly bit developers and tests - but the
+failure mode is a wrong credential with no error, which is the hardest kind to find.
+
+Fixed by snapshotting the environment at import (`_ENVIRONMENT`), before anything can touch it.
+
+### 3. `st.secrets` outside a runtime is a stale process-wide cache
+
+Outside a real Streamlit app run, `st.secrets` is a file parser holding a cache that outlives
+the directory it read. During testing it served the previous directory's key, so a
+deliberately-malformed file still "yielded" a valid key. `st.secrets` is now consulted only
+when `streamlit.runtime.exists()`; otherwise the file on disk, parsed fresh, is the authority.
+
+### 4. The key leaked into error messages
+
+With the key in a `?key=` query parameter, `requests`' own exception text quoted the full URL:
+
+```
+network error: HTTPSConnectionPool(host='generativelanguage.googleapis.com', ...)
+  Max retries exceeded with url: /v1beta/models/gemini-3.8-flash:generateContent?key=AIza...
+```
+
+The credential, in a terminal, screenshot-able. Two independent fixes, because one is not
+enough: the key now travels in the `x-goog-api-key` **header** (both forms are accepted by the
+API; only the header keeps it out of the URL), and every outbound exception string passes
+through `redact()`. Mutation-tested - removing either one re-introduces the leak.
+
+## `config.py` — one place, documented precedence
+
+    environment variable  >  .streamlit/secrets.toml  >  Streamlit Cloud secrets
+
+Environment first because a container must win. The local file next because it is the
+developer's copy. Streamlit last because there the file does not exist.
+
+`explain.py`, `gemini_extract.py` and `provider_apifootball.py` now resolve through it, so
+there is one order and one parser in the system instead of three copies that had already
+drifted apart.
+
+**Model names are configuration, not constants.** Google retires model IDs; a pinned string in
+source turns a routine change into a code edit and reports the failure as a bare HTTP 404.
+`GEMINI_MODELS="a,b"` overrides the list from the environment or the secrets file. The legacy
+v5 module already did this correctly (`GEMINI_MODELS = _env_list(...)`); the current modules
+had lost the behaviour.
+
+## Two commands that answer "is my setup right?"
+
+Both print no key, not even a prefix of one:
+
+```
+$ python config.py
+  secrets file      : .streamlit/secrets.toml (absent)
+  Gemini key        : NOT CONFIGURED
+  Gemini models     : 2 configured
+                      1. gemini-3.8-flash
+                      2. gemini-3.5-flash-lite
+  API-Football key  : NOT CONFIGURED
+```
+
+```
+$ python gemini_extract.py --check      # one live call per model, once a key exists
+live check : OK
+  gemini-3.8-flash           answered
+```
+
+`--check` distinguishes the three failures that need different fixes: a rejected key (401), a
+retired model ID (404, reported per model), and exhausted quota (429). An empty-but-valid reply
+counts as **success** - the call worked and the model had nothing to report; treating that as
+failure would make the check useless.
+
+## The seam this closes
+
+Stage 4 reported "no live Gemini call has ever been made" as its one unverified claim. That is
+still true of this environment - there is no key here and no route to `googleapis.com` - but it
+is no longer unanswerable: `--check` answers it in one command, and reports which of the three
+failure modes applies.
+
+## Tests
+
+| Suite | Checks | Change |
+|---|---|---|
+| `test_config` | **35** | new |
+| `test_gemini_extract` | **117** | 105 → 117 (redaction, header, live check) |
+| every other suite | unchanged | 16/16 green |
+
+Mutation-verified: reading live `os.environ` instead of the snapshot is caught (1 failure);
+removing the header AND the redaction together re-introduces the leak; removing either alone
+is caught by the corresponding assertion.
+
+**No secret is hardcoded anywhere.** `test_config` scans every top-level module for
+credential-shaped literals (`AIzaSy`, `sk-live`, `gsk_`) and fails if one appears.

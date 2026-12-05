@@ -300,7 +300,7 @@ def main():
     calls = []
 
     def first_fails(model):
-        if model == gx.EXTRACT_MODELS[0]:
+        if model == gx.extract_models()[0]:
             return None, "quota exhausted (HTTP 429)"
         return json.dumps({"statistics": [{"name": "shots", "value": 14, "side": "home"}]}), model
 
@@ -308,7 +308,7 @@ def main():
     outcome = gx.extract_statistics("<html/>", HINTS, key="fake-key")
     check(outcome.ok is True and len(outcome.statistics) == 1,
           "a failing first model falls through to the next")
-    check(outcome.model == gx.EXTRACT_MODELS[1],
+    check(outcome.model == gx.extract_models()[1],
           f"and the answering model is reported ({outcome.model})")
     check(len(calls) == 2, f"both models were tried in order ({len(calls)} calls)")
     check("statistics" in calls[0]["system"].lower() and "predict" in calls[0]["system"].lower(),
@@ -384,7 +384,85 @@ def main():
         if os.path.exists(db):
             os.unlink(db)
 
-    section("14. regressions")
+    section("14. the live check answers 'does my key work?' without a key here")
+
+    # The test suite cannot make a real call. `check_live()` is the command a user runs once a
+    # key exists, so it has to be right about what counts as success and failure - a check that
+    # reports OK for a rejected key is worse than no check at all.
+
+    saved = gx.TRANSPORT
+    try:
+        gx.TRANSPORT = lambda k, m, s, p: ('{"statistics": [], "not_shown": []}', m)
+        result = gx.check_live(key="fake")
+        check(result["ok"] is True,
+              "an empty-but-valid reply counts as a working credential, not a failure")
+        check(result["models"][0]["ok"] is True, "and names the model that answered")
+
+        gx.TRANSPORT = lambda k, m, s, p: ('{"statistics": [{"name": "shots", "value": 3}]}', m)
+        check(gx.check_live(key="fake")["ok"] is True, "a reply with statistics is also success")
+
+        gx.TRANSPORT = lambda k, m, s, p: (None, "key rejected (HTTP 401)")
+        result = gx.check_live(key="fake")
+        check(result["ok"] is False, "a rejected key is reported as failure")
+        check("401" in result["reason"], f"and the reason names the cause ({result['reason'][:40]})")
+
+        gx.TRANSPORT = lambda k, m, s, p: (
+            (None, f"model {m} not available") if "3.8" in m else ('{"statistics": []}', m))
+        result = gx.check_live(key="fake")
+        check(result["ok"] is True, "a retired first model falls through to the second")
+        check([e["ok"] for e in result["models"]] == [False, True],
+              "and both attempts are reported, so a stale model ID is visible")
+
+        # No key at all: refuse before the network, with a reason that says so.
+        result = gx.check_live(key="")
+        check(result["ok"] is False and "no GOOGLE_API_KEY" in result["reason"],
+              "with no key the check refuses without calling anything")
+    finally:
+        gx.TRANSPORT = saved
+
+    section("15. a credential never reaches an error message")
+
+    # Found the hard way: with the key in a `?key=` query parameter, requests' own exception
+    # text quoted the whole URL - the key, in a terminal, screenshot-able. Two independent
+    # defences are asserted here because either alone would have failed silently.
+    import requests
+
+    class Boom(Exception):
+        def __str__(self):
+            return "failed on https://api/x?key=AIzaLEAKME"
+
+    original = requests.post
+    requests.post = lambda *a, **k: (_ for _ in ()).throw(Boom())
+    try:
+        note = gx._call_gemini("AIzaLEAKME", "model", "system", "prompt")[1]
+        check("AIzaLEAKME" not in note, f"the key is redacted from a transport error ({note[:40]})")
+        check("<redacted>" in note, "and the redaction is visible, not silently dropped")
+
+        # The header is the primary defence: the key must not be in the URL at all, so a
+        # library that echoes the URL cannot echo the key.
+        captured = {}
+
+        def capture(url, **kwargs):
+            captured["url"] = url
+            captured["headers"] = kwargs.get("headers") or {}
+
+            class R:
+                status_code = 200
+
+                def json(self):
+                    return {"candidates": [{"content": {"parts": [{"text": "{}"}]}}]}
+            return R()
+
+        requests.post = capture
+        gx._call_gemini("AIzaLEAKME", "model", "system", "prompt")
+        check("AIzaLEAKME" not in captured["url"],
+              "the key is not in the request URL")
+        check(captured["headers"].get("x-goog-api-key") == "AIzaLEAKME",
+              "the key travels in the header instead")
+    finally:
+        requests.post = original
+
+    section("16. regressions")
 
     check(gx.spec()["temperature"] == 0.0,
           "temperature stays 0 - extraction is transcription, and creativity invents numbers")
