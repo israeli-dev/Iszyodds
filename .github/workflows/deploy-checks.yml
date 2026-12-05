@@ -40,6 +40,11 @@ jobs:
       - name: Market readiness and team fairness
         run: python tests/test_markets.py
 
+      # The contamination perimeter. Runs first because it is a policy gate, not a feature:
+      # if an external forecast can reach the model, nothing downstream is worth measuring.
+      - name: No forecast contamination
+        run: python tests/test_no_forecast_contamination.py
+
       # Per-market scoring and champion/challenger promotion. The refusals are the point:
       # a challenger that does not beat the champion by more than noise is not promoted, and
       # a promotion can always be rolled back.

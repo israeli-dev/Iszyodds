@@ -58,6 +58,12 @@ def _now():
 
 # ---------- synchronisation (Phase 6) ----------
 
+#: Re-exported so ingestion code has one obvious place to call. The implementation lives in
+#: canonical.py, next to the store it protects - a second copy here would be a second thing
+#: to keep in step, and the two would drift.
+reject_forecast_fields = canonical.reject_forecast_fields
+
+
 def sync_day(date_str, league_ids=None, db_path=None):
     """Fetch and store every fixture on one calendar date.
 
