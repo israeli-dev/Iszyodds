@@ -188,6 +188,11 @@ def is_forecast_key(key):
                        "predicts", "win_or_draw", "under_over", "expected_result")
 
 
+def snapshots_gate(payload):
+    """The store-boundary gate, called by the name the rest of the system uses."""
+    return canonical.reject_forecast_fields(payload)
+
+
 def find_forecast_keys(payload, path=""):
     """Every path in a nested structure whose key looks like a forecast."""
     found = []
@@ -420,7 +425,46 @@ def main():
               f"{name} contains no forecast field names")
 
     # ------------------------------------------------------------------
-    section("6. regressions")
+    section("6. the gate's own blind spots (found in Stage 4)")
+
+    # The extraction work found two holes in the vocabulary and one in the traversal. All
+    # three were in MERGED code, and all three were silent: a payload that carried a
+    # forecast was accepted, stored, and read as data.
+
+    # (a) A forecast key holding a dict or list was recursed INTO instead of refused. The
+    #     most common real shape is a predictions endpoint returning exactly this.
+    nested = {"probabilities": {"home": 0.5, "draw": 0.3, "away": 0.2}}
+    check(snapshots_gate(nested)["ok"] is False,
+          "a dict under a forecast key is refused, not descended into")
+    listed = {"tips": [{"home": 0.5}]}
+    check(snapshots_gate(listed)["ok"] is False,
+          "a list under a forecast key is refused too")
+    scalar = {"probabilities": 0.5}
+    check(snapshots_gate(scalar)["ok"] is False,
+          "and the scalar case that always worked still does")
+
+    # (b) The vocabulary matched 'probability' but not the plural, and had no 'chance' at all.
+    for plural in ("probabilities", "probability", "chance", "chances"):
+        check(canonical.is_forecast_field(plural),
+              f"'{plural}' is recognised as a forecast name")
+
+    # (c) Widening a gate is how real data starts getting refused instead. Our own market
+    #     names must survive it - 'double_chance' contains the marker 'chance'.
+    import markets
+    for name in markets.market_names():
+        check(not canonical.is_forecast_field(name),
+              f"our own market name '{name}' is not mistaken for a forecast")
+    outcome = snapshots_gate({"markets_issued": list(markets.ISSUED),
+                              "match_state": "PARTIALLY_READY"})
+    check(outcome["ok"] is True, "the engine's own output shape passes the gate")
+
+    # (d) And the statistics we do accept are still accepted.
+    clean = {"home": {"shots_total": 12, "shots_on_target": 5, "possession": 54}}
+    check(snapshots_gate(clean)["ok"] is True,
+          "ordinary statistics are still accepted after the widening")
+
+    # ------------------------------------------------------------------
+    section("7. regressions")
     check(find_forecast_keys({"prediction": 1}) == ["prediction"],
           "the gate still catches a bare 'prediction' key")
     check(find_forecast_keys({"home_goals": 2}) == [],

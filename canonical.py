@@ -337,8 +337,15 @@ def upsert_fixture(conn, fixture):
 #: Matching is by substring on the lower-cased name, because a payload cannot hide what it
 #: is called. `confidence` belongs here: a site's "prediction confidence" describes its
 #: forecast, not the football.
-FORECAST_MARKERS = ("forecast", "predict", "prob_", "probability", "tip", "odds", "bet",
-                    "confidence", "winner", "pick", "selection", "advice")
+#:
+#: Stage 4 widened three of these after the extraction tests found the gate was narrower than
+#: the vocabulary it claims to police: `probability` matched but `probabilities` did not,
+#: `prob_` missed `probabilities` too, and `chance` was absent entirely - so a site's
+#: "Chance" column and a plural "Probabilities" block were both waved through. Stem matching
+#: (`probabilit`) covers the singular, the plural and the adverb in one marker; a fixed list of
+#: spellings is exactly the kind of thing that goes stale silently.
+FORECAST_MARKERS = ("forecast", "predict", "prob_", "probabilit", "tip", "odds", "bet",
+                    "confidence", "winner", "pick", "selection", "advice", "chance")
 
 #: Exact names that are forecasts even though they carry no marker.
 FORECAST_EXACT = frozenset({
@@ -356,6 +363,10 @@ FORECAST_ALLOWED = frozenset({
     "passes_accurate", "passes_pct", "possession", "corners", "fouls", "offsides",
     "yellow_cards", "red_cards", "saves", "goals", "home_goals", "away_goals",
     "home_goals_ht", "away_goals_ht", "elapsed", "season", "league_id",
+    # Our OWN market name. It contains "chance" and is not a forecast from anybody: the engine
+    # produces it from the score matrix. Listed so the widened marker cannot start refusing the
+    # engine's own vocabulary - the allow-list is checked first precisely for this case.
+    "double_chance", "double_chance_1x", "double_chance_x2", "double_chance_12",
 })
 
 
@@ -377,9 +388,17 @@ def _forecast_paths(node, path=""):
     if isinstance(node, dict):
         for key, value in node.items():
             here = f"{path}.{key}" if path else str(key)
-            if is_forecast_field(key) and not isinstance(value, (dict, list)):
-                found.append(here)
-            elif is_forecast_field(key) and value in ({}, [], None, ""):
+            if is_forecast_field(key):
+                # ANY value under a forecast name is a forecast, whatever its type.
+                #
+                # This used to recurse instead, on the reasoning that a forecast key holding a
+                # dict must be a container of statistics. It is the opposite: the most common
+                # real shape is a forecast key holding the forecast, e.g.
+                #     {"probabilities": {"home": 0.5, "draw": 0.3, "away": 0.2}}
+                # or {"tips": [{"home": 0.5}]} - exactly what a predictions endpoint returns.
+                # The old code recursed into those dicts, found no forecast-named keys inside
+                # them, and passed the whole payload through. Scalars were caught; the shape
+                # that actually arrives in production was not.
                 found.append(here)
             else:
                 found.extend(_forecast_paths(value, here))
