@@ -132,6 +132,44 @@ MIN_MATCH_POSSESSION = 1.0
 #: catch a 0-1 value (sum ~1.0) and a doubled percentage (sum ~200), not to police rounding.
 POSSESSION_SUM_RANGE = (90.0, 110.0)
 
+#: Plausible bounds by statistic FAMILY, for the generic team-statistic record.
+#:
+#: `MatchStats` validates each field by name because it knows them all. `TeamStatRecord` does
+#: not - a source may call a statistic anything - so without this table it would accept a
+#: possession of 0.54 or a corners count of -3 and store it. That gap was found by the Stage 3
+#: extraction tests, which is exactly what those tests are for: the contract was clean for the
+#: fixtures it knew and silent for the ones it did not.
+#:
+#: Matching is on the statistic name with any `_per_game`/`_avg` suffix stripped, so
+#: `corners`, `corners_per_game` and `corners_avg` share one rule.
+STAT_BOUNDS = {
+    "possession": (MIN_MATCH_POSSESSION, 100.0),
+    "passes_pct": (0.0, 100.0),
+    "shot_accuracy": (0.0, 100.0),
+    "conversion": (0.0, 100.0),
+    "goals_scored": (0.0, 10.0),
+    "goals_conceded": (0.0, 10.0),
+    "goals": (0.0, 10.0),
+    "shots": (0.0, 50.0),
+    "shots_on_target": (0.0, 30.0),
+    "corners": (0.0, 30.0),
+    "cards": (0.0, 15.0),
+    "yellow_cards": (0.0, 15.0),
+    "red_cards": (0.0, 5.0),
+    "fouls": (0.0, 40.0),
+    "offsides": (0.0, 20.0),
+    "xg": (0.0, MAX_XG),
+    "xga": (0.0, MAX_XG),
+    "expected_goals": (0.0, MAX_XG),
+    "expected_goals_against": (0.0, MAX_XG),
+    "saves": (0.0, 25.0),
+}
+
+#: Suffixes that turn a total into a rate. Stripped before looking up STAT_BOUNDS.
+_RATE_SUFFIXES = ("_per_game", "_per_match", "_avg", "_average", "_per90")
+
+
+
 
 def _parse_utc(value):
     """Parse a timestamp and REQUIRE it to carry a timezone.
@@ -483,6 +521,32 @@ class TeamStatRecord(BaseModel):
             raise ValueError(f"state must be one of {allowed}, got {value!r}")
         return value
 
+    @field_validator("statistic_value")
+    @classmethod
+    def _plausible_for_its_name(cls, value, info):
+        """Bound the value by what the statistic is, not just by being a number.
+
+        Without this, the generic record accepted `possession: 0.54` and `corners: -3`,
+        because it had no idea which statistic it was holding. A statistic family that is
+        not in STAT_BOUNDS is left unbounded - the wrong response to an unfamiliar name is to
+        invent a range for it.
+        """
+        if value is None:
+            return None
+        name = str((info.data or {}).get("statistic_name") or "").strip().lower()
+        bounds = _bounds_for(name)
+        if bounds is None:
+            return value
+        low, high = bounds
+        if not (low <= value <= high):
+            raise ValueError(
+                f"{name}={value} is outside the plausible range {low:g}-{high:g} for that "
+                f"statistic"
+                + (" (possession uses the 0-100 convention; a value below "
+                   f"{MIN_MATCH_POSSESSION:g} looks like 0-1)" if name.startswith("possession")
+                   else ""))
+        return value
+
     @model_validator(mode="after")
     def _value_matches_state(self):
         """The two must agree, in both directions.
@@ -507,6 +571,16 @@ class TeamStatRecord(BaseModel):
 # ---------------------------------------------------------------------------
 # Adapters used by the store
 # ---------------------------------------------------------------------------
+
+def _bounds_for(statistic_name):
+    """(low, high) for a statistic name, or None when the name is not a known family."""
+    name = (statistic_name or "").strip().lower()
+    for suffix in _RATE_SUFFIXES:
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+            break
+    return STAT_BOUNDS.get(name)
+
 
 def _first_error(exc) -> str:
     """One readable line from a pydantic error, or a fallback for a plain exception."""
@@ -576,6 +650,7 @@ def spec():
         "percent_convention": f"{PERCENT_MIN:.0f}-{PERCENT_MAX:.0f}",
         "percent_fields": sorted(PERCENT_FIELDS),
         "max_count": MAX_COUNT,
+        "statistic_bounds": {k: list(v) for k, v in sorted(STAT_BOUNDS.items())},
         "max_xg": MAX_XG,
         "timestamps": "timezone-aware, normalised to UTC",
         "missing_policy": "missing, unsupported, failed and invalid are None - never 0",

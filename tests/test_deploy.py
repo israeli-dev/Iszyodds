@@ -41,8 +41,8 @@ ROOT = Path(__file__).resolve().parent.parent
 LOCAL_MODULES = {
     "provider_apifootball", "canonical", "features", "predictor", "explain",
     "pipeline", "backtest", "validation", "acquisition", "markets", "models",
-    "evidence", "eligibility", "calibration", "snapshots", "promotion", "no_forecast_contamination", "data_schema",
-    "data_schema",
+    "evidence", "eligibility", "calibration", "snapshots", "promotion", "no_forecast_contamination", "data_schema", "providers",
+    "data_schema", "providers", "test_providers",
 }
 
 # Modules retired in v6.0.0. They still exist under legacy/ for reference, but a top-level
@@ -276,6 +276,20 @@ def main() -> int:
         # The rule that stops a language model relabelling its own output as verified.
         check(evidence.is_usable(evidence.CONFLICTED) is False,
               "a conflicted value can never be used as model input")
+
+        # ---- statistical extraction refuses forecasts ----
+        import providers as _providers
+        check(callable(getattr(_providers, "get_source", None)),
+              "providers exposes get_source()")
+        check(_providers.fetchable_sources() == [],
+              "no web source is fetchable until its access policy is checked")
+        _adapter = _providers.ForebetAdapter()
+        check(_adapter.may_fetch()[0] is False,
+              "forebet refuses to fetch, which is the safe default")
+        check(_providers.looks_like_forecast("predicted score") is True,
+              "a predicted score is a forecast")
+        check(_providers.looks_like_forecast("shots on target") is False,
+              "shots on target is a statistic")
 
         # ---- the canonical data contract ----
         import data_schema

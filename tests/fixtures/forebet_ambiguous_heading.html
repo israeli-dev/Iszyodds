@@ -1,0 +1,10 @@
+<!DOCTYPE html>
+<html><body>
+<!-- The dangerous case: a table whose heading does not say whether these are results or
+     predictions. Both are "2-1". A parser keyed on the value shape would train on this. -->
+<table>
+  <tr><th>Match</th><th>Score</th></tr>
+  <tr><td>Arsenal vs Chelsea</td><td>2-1</td></tr>
+  <tr><td>Spurs vs Everton</td><td>1-1</td></tr>
+</table>
+</body></html>

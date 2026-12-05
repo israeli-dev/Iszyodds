@@ -40,6 +40,12 @@ jobs:
       - name: Market readiness and team fairness
         run: python tests/test_markets.py
 
+      # Statistical extraction and bounded pagination. No network: the pagination tests
+      # replace the HTTP layer and keep everything above it, and extraction runs against
+      # captured fixtures.
+      - name: Provider extraction and pagination
+        run: python tests/test_providers.py
+
       # The canonical data contract. Every provider row and statistics block passes through
       # it before storage, so a malformed value cannot reach the predictor.
       - name: Canonical data contract
