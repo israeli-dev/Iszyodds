@@ -1,0 +1,582 @@
+"""data_schema.py - the one canonical contract, validated before anything is stored.
+=============================================================================
+
+WHY PYDNATIC, AND WHY IT IS AN EXCEPTION
+----------------------------------------
+This repository's stated principle is "the standard library, no unused weight" - numpy and
+pandas were removed because a closed-form Poisson calculation over an 11x11 grid does not
+need them. Adding a dependency here contradicts that principle, so the reason has to be
+concrete rather than stylistic:
+
+    hand-rolled validation has already produced two real defects in this codebase.
+
+1. The home/away side-attribution bug. Provider statistics rows were filed by position
+   rather than by team id, so a complete home row was written and the away row was silently
+   left empty. Nothing raised; the away team's shot statistics simply vanished.
+2. The missing-vs-zero bug. A team with no published corners data was indistinguishable from
+   a team that took zero corners, and the model was fed zeros it should have refused.
+
+Both are failures of the same kind: an unchecked dict crossing a boundary. Pydantic is a
+library that does exactly this check, has been tested by far more people than will ever read
+this file, and reports *which field* failed rather than raising `KeyError`. That is worth
+one dependency. The exception is recorded here and in requirements.txt so a future reader
+does not remove it as accidental bloat.
+
+WHAT THIS MODULE IS NOT
+-----------------------
+It is not a second source of truth. `canonical.py` still owns the database schema; this
+module owns the *shape and sanity* of a payload before it reaches it. Both gates run, in
+order: forecast rejection (canonical) then structural validation (here).
+
+THE DISTINCTION THE WHOLE FILE EXISTS FOR
+-----------------------------------------
+Phase 4 requires these to be different things, and collapsing any two of them is how the
+original production bug happened:
+
+    OBSERVED      the source said a number, and 0 is a number   -> value is 0
+    MISSING       the source does not publish this field        -> value is None
+    UNSUPPORTED   this source has no such field at all          -> value is None
+    FAILED        the request for it failed                     -> value is None
+    INVALID       the source sent something impossible          -> rejected
+
+A genuine zero stays 0. Everything else stays None. **No code path in this module turns a
+missing value into a zero**, and `test_data_schema.py` asserts that by name.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+# ---------------------------------------------------------------------------
+# The five states a statistic can be in
+# ---------------------------------------------------------------------------
+
+OBSERVED = "observed"
+MISSING = "missing"
+UNSUPPORTED = "unsupported"
+FAILED = "failed"
+INVALID = "invalid"
+
+#: States that carry a usable number. Only OBSERVED does - 0 included, which is the point.
+NUMERIC_STATES = frozenset({OBSERVED})
+
+#: Why a statistic has no number. Kept as a tuple so a caller cannot invent a sixth reason
+#: and have it silently accepted.
+NO_VALUE_REASONS = (MISSING, UNSUPPORTED, FAILED, INVALID)
+
+
+def classify(value, *, supported=True, retrieval_failed=False):
+    """Classify one observed statistic into a state and a value.
+
+    The value is returned unchanged when it is a genuine observation, and `None` otherwise.
+    This function is the ONLY place the zero/absent distinction is made, so it can be
+    tested once instead of trusted everywhere.
+    """
+    if retrieval_failed:
+        return FAILED, None
+    if not supported:
+        return UNSUPPORTED, None
+    if value is None:
+        return MISSING, None
+    if isinstance(value, bool):
+        # `True` is a valid Python int and an invalid shot count.
+        return INVALID, None
+    if isinstance(value, (int, float)):
+        if value != value:                       # NaN
+            return INVALID, None
+        return OBSERVED, value
+    if isinstance(value, str):
+        text = value.strip()
+        if text in ("", "-", "N/A", "n/a", "null", "None"):
+            return MISSING, None
+        try:
+            return OBSERVED, float(text)
+        except ValueError:
+            return INVALID, None
+    return INVALID, None
+
+
+# ---------------------------------------------------------------------------
+# Field bounds
+# ---------------------------------------------------------------------------
+
+#: A count of anything in a football match. Generous enough for a freak result, tight
+#: enough to catch a value that is really a percentage or a whole-season total.
+MAX_COUNT = 100
+
+#: Expected goals are a per-match quantity, usually below 4 for one side. A published xG of
+#: 60 is not a large xG, it is a percentage from a different column - so it is rejected
+#: rather than quietly feeding the model a number 15 times too big.
+MAX_XG = 15.0
+
+#: Percentages use the 0-100 convention throughout this project. Mixing in 0-1 is how a
+#: 54% possession becomes 0.54 and then 0.54% - a bug that looks like a formatting issue
+#: and behaves like a modelling one.
+PERCENT_MIN, PERCENT_MAX = 0.0, 100.0
+
+PERCENT_FIELDS = frozenset({"possession", "passes_pct"})
+
+#: The smallest possession share a team can plausibly hold over a whole match.
+#:
+#: This is not a style rule - it is how a 0-1 value is caught. `0.54` sits comfortably inside
+#: the 0-100 range, so a range check waves it through, and it then reads as 0.54% possession
+#: for the rest of the pipeline. A team genuinely holding under 1% of the ball for ninety
+#: minutes does not happen; a provider using the 0-1 convention does.
+MIN_MATCH_POSSESSION = 1.0
+
+#: When both sides report possession, the two must describe the same convention. Rounding
+#: by a provider can put the sum at 99 or 101, so the band is generous - it is tuned to
+#: catch a 0-1 value (sum ~1.0) and a doubled percentage (sum ~200), not to police rounding.
+POSSESSION_SUM_RANGE = (90.0, 110.0)
+
+
+def _parse_utc(value):
+    """Parse a timestamp and REQUIRE it to carry a timezone.
+
+    A naive datetime in a football store is ambiguous by hours, and the anti-leakage filter
+    compares kickoff times. An ambiguous cutoff either leaks future results into a backtest
+    or discards valid history, and both fail silently.
+    """
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError(f"not an ISO-8601 timestamp: {value!r}") from exc
+    else:
+        raise ValueError(f"a timestamp must be a string or datetime, got {type(value).__name__}")
+
+    if parsed.tzinfo is None:
+        raise ValueError(
+            f"timestamp {value!r} has no timezone. Refusing it: an ambiguous kickoff time "
+            f"makes the anti-leakage cutoff wrong, and wrong in whichever direction the "
+            f"server happens to sit."
+        )
+    return parsed.astimezone(timezone.utc)
+
+
+# ---------------------------------------------------------------------------
+# Fixture
+# ---------------------------------------------------------------------------
+
+class Fixture(BaseModel):
+    """One fixture, as stored. Mirrors canonical.FIXTURE_COLUMNS.
+
+    Required: identity and kickoff. Everything a provider may omit is optional and stays
+    None - never 0. A fixture with no score is not a 0-0.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str = Field(min_length=1)
+    provider_fixture_id: str
+    league_id: Optional[int] = None
+    league_name: Optional[str] = None
+    league_country: Optional[str] = None
+    league_round: Optional[str] = None
+    season: Optional[int] = None
+    home_team_id: Optional[int] = None
+    home_team: Optional[str] = None
+    away_team_id: Optional[int] = None
+    away_team: Optional[str] = None
+    kickoff_utc: Optional[str] = None
+    status: Optional[str] = None
+    status_short: Optional[str] = None
+    elapsed: Optional[int] = None
+    venue: Optional[str] = None
+    home_goals: Optional[int] = None
+    away_goals: Optional[int] = None
+    home_goals_ht: Optional[int] = None
+    away_goals_ht: Optional[int] = None
+
+    #: Derived by the provider mapper, not a stored column. Accepted and ignored so the
+    #: mapper's output can be validated without a translation step that could itself drift.
+    finished: Optional[bool] = None
+
+    @field_validator("provider_fixture_id", mode="before")
+    @classmethod
+    def _stringify_id(cls, value):
+        """Provider fixture ids are integers in the API and TEXT in the store.
+
+        Normalising here rather than at the call site means one rule instead of one per
+        caller, and it is what stops `"3001"` and `3001` becoming two rows.
+        """
+        if value is None:
+            raise ValueError("provider_fixture_id is required - a row without an id is not "
+                             "storable and cannot be guessed")
+        if isinstance(value, bool):
+            raise ValueError(f"provider_fixture_id cannot be a boolean: {value!r}")
+        text = str(value).strip()
+        if not text:
+            raise ValueError("provider_fixture_id is empty")
+        return text
+
+    @field_validator("kickoff_utc")
+    @classmethod
+    def _require_tz(cls, value):
+        if value is None:
+            return None
+        parsed = _parse_utc(value)
+        return parsed.isoformat()
+
+    @field_validator("home_goals", "away_goals", "home_goals_ht", "away_goals_ht",
+                     "elapsed")
+    @classmethod
+    def _non_negative(cls, value, info):
+        if value is None:
+            return None
+        if value < 0:
+            raise ValueError(f"{info.field_name} cannot be negative ({value}); "
+                             f"a negative goal count is a parsing error, not a result")
+        if info.field_name != "elapsed" and value > MAX_COUNT:
+            raise ValueError(f"{info.field_name}={value} exceeds any plausible match total")
+        return value
+
+    @model_validator(mode="after")
+    def _identity_consistent(self):
+        """A fixture must name two different teams, or it is not a fixture.
+
+        This is the guard the side-attribution bug needed: if both sides resolve to the same
+        id, every downstream statistic is ambiguous and the honest response is to refuse the
+        row rather than pick one.
+        """
+        if (self.home_team_id is not None and self.away_team_id is not None
+                and self.home_team_id == self.away_team_id):
+            raise ValueError(f"home and away are the same team ({self.home_team_id})")
+        if self.home_goals is not None and self.status == "scheduled":
+            raise ValueError("a scheduled fixture cannot already have a score")
+        return self
+
+
+# ---------------------------------------------------------------------------
+# Per-match statistics
+# ---------------------------------------------------------------------------
+
+class MatchStats(BaseModel):
+    """One side's published statistics for one match.
+
+    `extra="forbid"` on purpose: a field this schema does not know about is either a typo
+    (silently dropped, model starves) or a forecast that slipped past the earlier gate.
+    Both should stop here.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    shots_total: Optional[float] = None
+    shots_on_target: Optional[float] = None
+    shots_off_target: Optional[float] = None
+    shots_inside_box: Optional[float] = None
+    shots_outside_box: Optional[float] = None
+    shots_blocked: Optional[float] = None
+    possession: Optional[float] = None
+    corners: Optional[float] = None
+    fouls: Optional[float] = None
+    offsides: Optional[float] = None
+    yellow_cards: Optional[float] = None
+    red_cards: Optional[float] = None
+    saves: Optional[float] = None
+    passes_total: Optional[float] = None
+    passes_accurate: Optional[float] = None
+    passes_pct: Optional[float] = None
+
+    @field_validator("*")
+    @classmethod
+    def _sane(cls, value, info):
+        if value is None:
+            return None
+        name = info.field_name
+        if value != value:
+            raise ValueError(f"{name} is NaN")
+        if value < 0:
+            raise ValueError(f"{name} cannot be negative ({value})")
+        if name in PERCENT_FIELDS:
+            if not (PERCENT_MIN <= value <= PERCENT_MAX):
+                raise ValueError(
+                    f"{name}={value} is outside 0-100. This project uses the 0-100 "
+                    f"convention; a 0-1 value here becomes 100x too small downstream.")
+            if name == "possession" and 0 < value < MIN_MATCH_POSSESSION:
+                raise ValueError(
+                    f"possession={value} looks like the 0-1 convention. It is inside the "
+                    f"0-100 range, which is why a range check alone does not catch it, and "
+                    f"a whole-match share below {MIN_MATCH_POSSESSION}% does not occur.")
+        elif value > MAX_COUNT:
+            raise ValueError(f"{name}={value} exceeds any plausible per-match count")
+        return value
+
+    @model_validator(mode="after")
+    def _internally_consistent(self):
+        """Shots on target cannot exceed total shots.
+
+        A violation means the two numbers describe different matches (or different teams),
+        which is exactly the failure mode of the side-attribution bug. Refusing is safer
+        than storing a contradiction the model will happily average.
+        """
+        if (self.shots_total is not None and self.shots_on_target is not None
+                and self.shots_on_target > self.shots_total):
+            raise ValueError(
+                f"shots_on_target ({self.shots_on_target}) exceeds shots_total "
+                f"({self.shots_total}) - the two figures are not from the same team")
+        if self.possession is not None and self.possession > 100:
+            raise ValueError(f"possession={self.possession} is not a percentage")
+        return self
+
+
+def validate_stats(block):
+    """Validate one {home: {...}, away: {...}} block. Returns (ok, models, errors)."""
+    if not isinstance(block, dict):
+        return False, {}, ["statistics block is not a dictionary"]
+    models, errors = {}, []
+    for side in ("home", "away"):
+        row = block.get(side)
+        # `row is None` (side not supplied) is different from `row == {}` (side supplied with
+        # every statistic absent). The second is a real, common case - a provider that has
+        # the match but no statistics for it - and must yield a record of Nones rather than
+        # no record at all, or the caller cannot tell "no data" from "no match".
+        if row is None:
+            continue
+        try:
+            models[side] = MatchStats(**row)
+        except Exception as exc:
+            errors.append(f"{side}: {_first_error(exc)}")
+
+    # Cross-side check. Possession is the one statistic that must add up across the two
+    # sides, which makes the pair a self-checking measurement: two numbers that do not
+    # approximately total the whole are not describing the same match, or not in the same
+    # convention. There is no single-row version of this test.
+    if not errors and "home" in models and "away" in models:
+        home_p = models["home"].possession
+        away_p = models["away"].possession
+        if home_p is not None and away_p is not None:
+            total = home_p + away_p
+            low, high = POSSESSION_SUM_RANGE
+            if not (low <= total <= high):
+                errors.append(
+                    f"possession totals {total:g}%, outside {low:g}-{high:g}%. The two "
+                    f"sides use different conventions, or these are not the two sides of "
+                    f"one match")
+    return not errors, models, errors
+
+
+# ---------------------------------------------------------------------------
+# Historical match record (the shape features.py consumes, per Phase 4)
+# ---------------------------------------------------------------------------
+
+class MatchRecord(BaseModel):
+    """One team's view of one finished match.
+
+    This is the contract the assignment's "historical match record" describes, and it is
+    validated on construction so a malformed record cannot reach `features.aggregate()`.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    fixture_id: str
+    team_id: int
+    opponent_id: Optional[int] = None
+    kickoff_utc: str
+    home_or_away: str
+    goals_scored: Optional[float] = None
+    goals_conceded: Optional[float] = None
+    shots: Optional[float] = None
+    shots_on_target: Optional[float] = None
+    corners: Optional[float] = None
+    cards: Optional[float] = None
+    xg: Optional[float] = None
+    xga: Optional[float] = None
+
+    @field_validator("fixture_id", mode="before")
+    @classmethod
+    def _id(cls, value):
+        if value is None:
+            raise ValueError("fixture_id is required")
+        return str(value)
+
+    @field_validator("kickoff_utc")
+    @classmethod
+    def _tz(cls, value):
+        return _parse_utc(value).isoformat()
+
+    @field_validator("home_or_away")
+    @classmethod
+    def _side(cls, value):
+        lowered = str(value).strip().lower()
+        if lowered not in ("home", "away"):
+            raise ValueError(f"home_or_away must be 'home' or 'away', got {value!r}")
+        return lowered
+
+    @field_validator("goals_scored", "goals_conceded", "shots", "shots_on_target",
+                     "corners", "cards")
+    @classmethod
+    def _count(cls, value, info):
+        if value is None:
+            return None
+        if value < 0 or value > MAX_COUNT:
+            raise ValueError(f"{info.field_name}={value} is not a plausible match count")
+        return value
+
+    @field_validator("xg", "xga")
+    @classmethod
+    def _xg(cls, value, info):
+        if value is None:
+            return None
+        if value < 0 or value > MAX_XG:
+            raise ValueError(f"{info.field_name}={value} is not a plausible per-match xG")
+        return value
+
+    @model_validator(mode="after")
+    def _not_self(self):
+        if self.opponent_id is not None and self.opponent_id == self.team_id:
+            raise ValueError(f"a team cannot play itself (id {self.team_id})")
+        return self
+
+
+# ---------------------------------------------------------------------------
+# Team statistical record (Phase 4)
+# ---------------------------------------------------------------------------
+
+class TeamStatRecord(BaseModel):
+    """One named statistic for one team, with the provenance the assignment requires."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    team_id: int
+    competition_id: Optional[int] = None
+    season: Optional[int] = None
+    statistic_name: str = Field(min_length=1)
+    statistic_value: Optional[float] = None
+    sample_size: Optional[int] = None
+    source: str = Field(min_length=1)
+    source_timestamp: Optional[str] = None
+    retrieval_timestamp: Optional[str] = None
+    state: str = OBSERVED
+
+    @field_validator("source_timestamp", "retrieval_timestamp")
+    @classmethod
+    def _tz(cls, value):
+        if value is None:
+            return None
+        return _parse_utc(value).isoformat()
+
+    @field_validator("sample_size")
+    @classmethod
+    def _sample(cls, value):
+        if value is None:
+            return None
+        if value < 0:
+            raise ValueError(f"sample_size cannot be negative ({value})")
+        return value
+
+    @field_validator("state")
+    @classmethod
+    def _state(cls, value):
+        allowed = (OBSERVED,) + NO_VALUE_REASONS
+        if value not in allowed:
+            raise ValueError(f"state must be one of {allowed}, got {value!r}")
+        return value
+
+    @model_validator(mode="after")
+    def _value_matches_state(self):
+        """The two must agree, in both directions.
+
+        A record claiming OBSERVED with no value is a missing number pretending to be data.
+        A record claiming MISSING with a value is a number whose provenance is confused.
+        Either way the pair is contradictory and the honest response is to reject it.
+        """
+        if self.state == OBSERVED and self.statistic_value is None:
+            raise ValueError(
+                f"state is 'observed' but statistic_value is None for "
+                f"'{self.statistic_name}' - a missing number cannot be observed data")
+        if self.state in NO_VALUE_REASONS and self.statistic_value is not None:
+            raise ValueError(
+                f"state is '{self.state}' but statistic_value is "
+                f"{self.statistic_value} - a number cannot be simultaneously absent")
+        if self.statistic_value is not None and self.statistic_value != self.statistic_value:
+            raise ValueError("statistic_value is NaN")
+        return self
+
+
+# ---------------------------------------------------------------------------
+# Adapters used by the store
+# ---------------------------------------------------------------------------
+
+def _first_error(exc) -> str:
+    """One readable line from a pydantic error, or a fallback for a plain exception."""
+    errors = getattr(exc, "errors", None)
+    if callable(errors):
+        try:
+            items = errors()
+            if items:
+                first = items[0]
+                loc = ".".join(str(p) for p in first.get("loc", ()))
+                msg = first.get("msg", "invalid")
+                return f"{loc}: {msg}" if loc else msg
+        except Exception:
+            pass
+    return str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+
+
+def validate_fixture(payload):
+    """Validate one fixture row. Returns (ok, model_or_None, error_text)."""
+    try:
+        return True, Fixture(**payload), ""
+    except Exception as exc:
+        return False, None, _first_error(exc)
+
+
+def validate_statistics(block):
+    """Validate a statistics block. Returns (ok, models_or_None, error_text)."""
+    ok, models, errors = validate_stats(block)
+    return ok, (models if ok else None), "; ".join(errors)
+
+
+def validate_match_record(payload):
+    """Validate one historical match record. Returns (ok, model_or_None)."""
+    try:
+        return True, MatchRecord(**payload)
+    except Exception:
+        return False, None
+
+
+def validate_team_stat(payload):
+    """Validate one team statistical record. Returns (ok, model_or_None)."""
+    try:
+        return True, TeamStatRecord(**payload)
+    except Exception:
+        return False, None
+
+
+def is_valid(payload, kind="fixture"):
+    """Convenience predicate, used by tests and call sites that only need a verdict."""
+    if kind == "fixture":
+        return validate_fixture(payload)[0]
+    if kind == "statistics":
+        return validate_statistics(payload)[0]
+    raise ValueError(f"unknown kind {kind!r}")
+
+
+def spec():
+    """The contract, as data, so tests and docs can assert against one object."""
+    return {
+        "fixtures": sorted(Fixture.model_fields),
+        "fixture_required": ["provider", "provider_fixture_id"],
+        "statistics": sorted(MatchStats.model_fields),
+        "match_record": sorted(MatchRecord.model_fields),
+        "team_stat": sorted(TeamStatRecord.model_fields),
+        "states": (OBSERVED,) + NO_VALUE_REASONS,
+        "numeric_states": sorted(NUMERIC_STATES),
+        "percent_convention": f"{PERCENT_MIN:.0f}-{PERCENT_MAX:.0f}",
+        "percent_fields": sorted(PERCENT_FIELDS),
+        "max_count": MAX_COUNT,
+        "max_xg": MAX_XG,
+        "timestamps": "timezone-aware, normalised to UTC",
+        "missing_policy": "missing, unsupported, failed and invalid are None - never 0",
+    }

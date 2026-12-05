@@ -41,7 +41,8 @@ ROOT = Path(__file__).resolve().parent.parent
 LOCAL_MODULES = {
     "provider_apifootball", "canonical", "features", "predictor", "explain",
     "pipeline", "backtest", "validation", "acquisition", "markets", "models",
-    "evidence", "eligibility", "calibration", "snapshots", "promotion", "no_forecast_contamination",
+    "evidence", "eligibility", "calibration", "snapshots", "promotion", "no_forecast_contamination", "data_schema",
+    "data_schema",
 }
 
 # Modules retired in v6.0.0. They still exist under legacy/ for reference, but a top-level
@@ -275,6 +276,17 @@ def main() -> int:
         # The rule that stops a language model relabelling its own output as verified.
         check(evidence.is_usable(evidence.CONFLICTED) is False,
               "a conflicted value can never be used as model input")
+
+        # ---- the canonical data contract ----
+        import data_schema
+        ok, model, error = data_schema.validate_statistics({"home": {"corners": 0}})
+        check(ok and model["home"].corners == 0, "a genuine zero survives the contract")
+        ok, _m, _e = data_schema.validate_statistics({"home": {"corners": None}})
+        check(ok and _m["home"].corners is None, "an absent value stays absent")
+        check(data_schema.validate_fixture(
+            {"provider": "api-football", "provider_fixture_id": 1,
+             "kickoff_utc": "2026-08-01T15:00:00"})[0] is False,
+            "a naive timestamp is refused by the contract")
 
         # ---- the forecast perimeter ----
         # An external site may supply statistics; it may never supply a prediction. The
