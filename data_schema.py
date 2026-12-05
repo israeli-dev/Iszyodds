@@ -430,6 +430,19 @@ class MatchRecord(BaseModel):
     cards: Optional[float] = None
     xg: Optional[float] = None
     xga: Optional[float] = None
+    # ---- the opponent's published detail, kept as the DEFENSIVE view ----
+    #
+    # These exist because a team's defensive strength is not "goals conceded" alone. Shots and
+    # possession conceded are the same match from the other side, and dropping them here would
+    # silently remove `shots_conceded_per_game` (which predictor.py reads) from every feature
+    # set - a refactor that changes the model while looking like a rename.
+    #
+    # They are stored as the opponent's RAW count, not as a team-level total, so a caller can
+    # never confuse one match's opposition output with a season aggregate.
+    shots_conceded: Optional[float] = None
+    shots_on_target_conceded: Optional[float] = None
+    possession_opponent: Optional[float] = None
+    possession: Optional[float] = None
 
     @field_validator("fixture_id", mode="before")
     @classmethod
@@ -452,13 +465,34 @@ class MatchRecord(BaseModel):
         return lowered
 
     @field_validator("goals_scored", "goals_conceded", "shots", "shots_on_target",
-                     "corners", "cards")
+                     "corners", "cards", "shots_conceded", "shots_on_target_conceded")
     @classmethod
     def _count(cls, value, info):
         if value is None:
             return None
         if value < 0 or value > MAX_COUNT:
             raise ValueError(f"{info.field_name}={value} is not a plausible match count")
+        return value
+
+    @field_validator("possession", "possession_opponent")
+    @classmethod
+    def _percent(cls, value, info):
+        """Possession uses the 0-100 convention, and 0-1 is refused rather than rescaled.
+
+        This mirrors MatchStats for the same reason: `0.54` sits inside 0-100, so a range
+        check alone waves it through and it reads as 0.54% for the rest of the pipeline.
+        """
+        if value is None:
+            return None
+        if not (PERCENT_MIN <= value <= PERCENT_MAX):
+            raise ValueError(
+                f"{info.field_name}={value} is outside 0-100. This project uses the 0-100 "
+                f"convention; a 0-1 value here becomes 100x too small downstream.")
+        if 0 < value < MIN_MATCH_POSSESSION:
+            raise ValueError(
+                f"{info.field_name}={value} looks like the 0-1 convention. It is inside the "
+                f"0-100 range, which is why a range check alone does not catch it, and a "
+                f"whole-match share below {MIN_MATCH_POSSESSION}% does not occur.")
         return value
 
     @field_validator("xg", "xga")
@@ -475,6 +509,28 @@ class MatchRecord(BaseModel):
         if self.opponent_id is not None and self.opponent_id == self.team_id:
             raise ValueError(f"a team cannot play itself (id {self.team_id})")
         return self
+
+    def as_phase5(self):
+        """The Phase-5 names, for code written against the assignment's wording.
+
+        An alias view rather than a second schema: both names read the same stored value, so
+        they cannot disagree, and there is still exactly one contract.
+        """
+        return {
+            "fixture_id": self.fixture_id,
+            "team_id": self.team_id,
+            "opponent_id": self.opponent_id,
+            "kickoff_utc": self.kickoff_utc,
+            "home_or_away": self.home_or_away,
+            "goals_scored": self.goals_scored,
+            "goals_conceded": self.goals_conceded,
+            "shots": self.shots,
+            "shots_on_target": self.shots_on_target,
+            "corners": self.corners,
+            "cards": self.cards,
+            "xg": self.xg,
+            "xga": self.xga,
+        }
 
 
 # ---------------------------------------------------------------------------

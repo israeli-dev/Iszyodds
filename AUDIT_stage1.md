@@ -564,3 +564,228 @@ nothing that computes a probability has been touched.
 * pagination followed and bounded — ✅
 * **parse verified against a live page** — ✗ impossible in this environment; stated in
   `providers.spec()["verified_against"]` so no reader can mistake the claim
+
+---
+
+# Stage 5 result — recency weighting and opponent adjustment
+
+This is the first stage that changes what the model computes. Both changes are **off by
+default**, and the historical behaviour is provably identical until a backtest says otherwise.
+
+## Same weights, before and after
+
+The historical linear decay was:
+`1.0 − ((1.0 − 0.4) / (n − 1)) · i`
+
+The new `_weights(n, scheme="linear")` produces **byte-identical** output for n = 2, 3, 5, 6,
+10 and 15. Nothing that ran before this stage computes a different number unless somebody
+calls `set_recency()` or `set_opponent_adjustment()`.
+
+## Three recency schemes, because a control is required
+
+| Scheme | n=5 |
+|---|---|
+| `none` | 1.0, 1.0, 1.0, 1.0, 1.0 |
+| `linear` (default) | 1.0, 0.85, 0.70, 0.55, 0.40 |
+| `exponential` (decay 0.8) | 1.0, 0.80, 0.64, 0.51, 0.41 |
+
+`none` exists so "recency weighting helps" can be tested rather than assumed. Without a
+control there is no way to distinguish a good weighting scheme from the absence of one.
+
+**The floor matters more than it looks.** With a 15-match window and no floor, exponential
+decay puts the oldest match at `0.8^14 = 0.044` — effectively zero. The window would claim
+fifteen matches of evidence while the model used five, and every sample-size guard downstream
+would be reading the wrong number. `RECENCY_FLOOR = 0.15` bounds it, and a test asserts the
+floor binds.
+
+## Opponent adjustment — the method, and what it deliberately avoids
+
+For each historical match:
+
+```
+adjustment  = opponent's goals-conceded average / league average
+adjusted GF = observed GF / adjustment      (goals vs a leaky side count less)
+```
+
+**It does not use the opponent's current rating.** That rating is computed from the same
+matches, so an adjustment built from it would double-count the very performance being
+adjusted. The opponent's conceded average is a property of the opponent alone — a single
+application, not a loop.
+
+Measured on the biased test league, for a strong team whose fixtures skew toward other strong
+sides:
+
+```
+adjustment off : goals_for_per_game = 1.786
+adjustment on  : goals_for_per_game = 1.570   (5 of 5 records adjusted)
+```
+
+## The defect this stage's own measurement found
+
+The first walk-forward comparison returned **identical log loss** for "adjustment off" and
+"adjustment on":
+
+```
+exponential 0.8                          log loss 0.8583
+exponential 0.8 + opponent adjustment    log loss 0.8583   <- identical
+```
+
+The adjustment was a **silent no-op**. `features.match_record()` never recorded
+`opponent_id`, so `_opponent_averages()` found no opponents, the report said *"no opponent has
+a large enough sample to adjust by"* — which sounds like a data problem, not a wiring one —
+and every record passed through unchanged.
+
+A feature that is wired up but inert is worse than an absent one, because the report says it
+ran. Fixed by recording `opponent_id` in `match_record()`, and pinned by four assertions in
+section 11 that fail if the adjustment reports success without changing a published number.
+
+## Measured: does either change help?
+
+Walk-forward, 52 scored matches, one league, one window, identical cutoff for every
+configuration:
+
+| Configuration | Log loss | Brier | Accuracy |
+|---|---|---|---|
+| **no recency weighting (control)** | **0.8470** | **0.4788** | 63.5% |
+| linear recency (current default) | 0.8563 | 0.4829 | 63.5% |
+| exponential decay 0.8 | 0.8583 | 0.4843 | 63.5% |
+| linear + opponent adjustment | 0.8671 | 0.4949 | 63.5% |
+| exponential 0.8 + adjustment | 0.8683 | 0.4960 | 63.5% |
+
+**Neither change improves the result, and both make it slightly worse.** Flat weighting beats
+every recency scheme; adding the opponent adjustment on top makes things worse again. Accuracy
+is identical across all five, which is the usual lesson: log loss discriminates where accuracy
+cannot.
+
+### Why this is reported rather than acted on
+
+Three reasons the answer is *not* "revert and simplify":
+
+1. **The league is a Poisson generator with fixed per-team multipliers.** In a world with no
+   form drift, recency weighting can only add variance — there is nothing for it to track.
+   The experiment is correct and its conclusion is about the generator.
+2. **52 matches.** A log-loss spread of 0.011 across 52 predictions is well inside noise.
+   The `promotion` gate would refuse to promote on it, and so should a reader.
+3. **The mechanism is now testable.** Before this stage the 0.4 floor was an untuned constant
+   and opponent adjustment did not exist. Now both can be evaluated against real fixtures with
+   one call, which is the piece that was missing.
+
+**The defaults are therefore unchanged:** linear recency, adjustment off. A model that has not
+demonstrated improvement does not get to replace the champion — the same rule `promotion.py`
+enforces for model families.
+
+## Test results — 14/14 suites green
+
+| Suite | Checks | Result |
+|---|---|---|
+| `test_features` | **57** | PASS (new) |
+| `test_providers` | 117 | PASS |
+| `test_data_schema` | 75 | PASS |
+| `test_no_forecast_contamination` | 64 | PASS |
+| `test_promotion` | 93 | PASS |
+| `test_snapshots` | 59 | PASS |
+| `test_calibration` | 75 | PASS |
+| `test_eligibility` | 70 | PASS |
+| `test_evidence` | 86 | PASS |
+| `test_models` | 67 | PASS |
+| deploy, pipeline, markets, app | all | PASS |
+
+`predictor.py`, `models.py`, `markets.py`, `eligibility.py`, `calibration.py`,
+`backtest.py` and `app.py` are **unchanged**. `features.py` is the only numeric module
+touched, and its default path is bit-for-bit what it was.
+
+## Gate S5 — mechanism met, improvement not demonstrated
+
+* recency weighting configurable and validated by backtest — ✅ (the evaluation exists; the
+  answer was "no improvement")
+* opponent-strength adjustment implemented — ✅ and measured to be slightly harmful here
+* small samples shrink toward average — ✅ unchanged from `_strength()`
+* home/away separated — ✅ unchanged
+* **demonstrated improvement** — ✗. On a simulated league with no form drift, recency
+  weighting cannot help. Stated rather than dressed up.
+
+---
+
+# Closing Gate S2 — the record that actually flows
+
+Stage 2 left one hole open and named it: `features.py` built its own dicts instead of
+constructing `data_schema.MatchRecord`. The audit said the fix "belongs with the feature work
+in Stage 5". Stage 5 shipped without it. This closes it.
+
+## What was actually wrong
+
+`MatchRecord` was **an orphan**. `grep` for construction sites across the repository returned
+exactly one hit — inside its own test file. Stage 2's claim that the contract is "enforced at
+every ingress" was true of the store boundary and false of the feature layer, and the
+distinction matters: a schema that only a test constructs is documentation, not enforcement.
+
+## Why it could not simply be swapped in
+
+The two shapes disagree on names:
+
+| `MatchRecord` (contract) | engine dict (every consumer) | consumers |
+|---|---|---|
+| `goals_scored` | `goals_for` | `aggregate`, `form_string`, app |
+| `goals_conceded` | `goals_against` | `aggregate`, `form_string`, app |
+| `home_or_away` | `venue` | `aggregate`, app |
+| — | `points`, `win`, `draw`, `loss`, `clean_sheet`, `failed_to_score` | `aggregate`, `form_string` |
+| — | `shots_conceded`, `shots_on_target_conceded`, `possession_conceded` | `predictor.py` reads `shots_conceded_per_game` |
+
+A naive `MatchRecord(**rec).model_dump()` would have **silently deleted three fields**, and
+`predictor.py`'s use of `has_defensive_detail` / `shots_conceded_per_game` would have fallen
+back without raising anything. That is the same class of failure as the Stage 5 no-op: a
+refactor that reads like a rename and behaves like a deletion.
+
+## The shape of the fix
+
+`MatchRecord` is extended with the defensive view it was missing —
+`shots_conceded`, `shots_on_target_conceded`, `possession_opponent` — under the same bounds as
+`MatchStats` (`MAX_COUNT`, and the 0-100 possession convention including the `0.54` refusal).
+`features.match_record()` now **constructs and validates** one of these, then maps it into the
+engine's historical names through a single `_ENGINE_NAMES` table. One object, one validation,
+two views.
+
+## Proving it changed nothing
+
+A fixed 12-team synthetic store was scored before and after the change — four windows (5, 6,
+10, 15) plus the opponent-adjusted path — and every leaf value of the resulting feature set
+compared:
+
+```
+leaf values compared: 724
+values that differ : 4
+non-score differences: 0
+```
+
+**Every computed number is identical.** The four differences were mine, and they were a
+regression I had just introduced: the contract stores goals as floats, so the human-readable
+score line became `"0.0-2.0"`. Fixed by collapsing only the syntactic `.0` (`repr` minus a
+trailing `.0`), which leaves fractional adjusted values byte-identical.
+
+## What the new tests pin — 68 checks, up from 57
+
+* a record the engine built **re-validates against the contract**
+* the defensive fields survive the round trip (`shots_conceded == 8`, not `None`)
+* a `0-1` possession value is **refused**, not stored and later read as 0.54%
+* a negative corner count is refused
+* a genuine zero is still zero, and aggregates to a real average of zero
+
+Three mutations were applied to confirm the tests bite:
+
+| Mutation | Result |
+|---|---|
+| drop the defensive fields from the record | **caught** — "shots conceded are carried, not dropped (None)" |
+| weaken the 0-1 possession bound | **caught** — "a 0-1 possession value is refused" |
+| (baseline, unmutated) | 68/68 pass |
+
+## Gate S2 — now met
+
+* one schema, not several — ✅ **`MatchRecord` is constructed on the production path**
+* canonical schema prevents malformed data reaching the predictor — ✅ both ingress *and*
+  the feature hand-off
+* missing statistics handled correctly — ✅ unchanged
+* timezone-aware timestamps — ✅ unchanged
+
+**No longer partially met.** Nothing about the model changed: `predictor.py`, `models.py`,
+`markets.py`, `eligibility.py`, `calibration.py`, `backtest.py` and `app.py` keep their
+Stage 5 contents, and the defence above means they see exactly the numbers they saw before.

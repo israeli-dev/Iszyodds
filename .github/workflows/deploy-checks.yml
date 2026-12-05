@@ -40,6 +40,11 @@ jobs:
       - name: Market readiness and team fairness
         run: python tests/test_markets.py
 
+      # Recency weighting and opponent adjustment, including the walk-forward comparison
+      # that decides whether either is an improvement rather than a preference.
+      - name: Feature weighting and opponent adjustment
+        run: python tests/test_features.py
+
       # Statistical extraction and bounded pagination. No network: the pagination tests
       # replace the HTTP layer and keep everything above it, and extraction runs against
       # captured fixtures.
