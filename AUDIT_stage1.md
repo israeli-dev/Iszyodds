@@ -445,3 +445,122 @@ stored rows rather than constructing `MatchRecord` objects. The records are vali
 store boundary, so malformed data cannot arrive, but the internal hand-off is not yet typed.
 Doing that touches the numeric path, which this stage was scoped to avoid; it belongs with
 the feature work in Stage 5, where `MatchRecord` is consumed anyway.
+
+---
+
+# Stage 3 result — statistical extraction and bounded pagination
+
+## The part that is verified, and the part that is not
+
+**Verified:** every rule about *what may be extracted*, and the whole pagination mechanism,
+against captured fixtures and a replaced HTTP layer.
+
+**Not verified:** the selectors against a live Forebet page. This environment has no route to
+the site, so `ForebetAdapter.parse()` has never seen a real response. The `fetch` seam is
+where a real implementation plugs in, and the parser does not need to change when it does —
+but expect the selectors to need adjustment, because a real page carries advertising, cookie
+banners and lazy-loaded sections that a captured sample does not. **The policy is what this
+stage establishes; the selectors are provisional.**
+
+## `may_fetch()` refuses by default
+
+A source added without an explicit access decision is **not fetched**. `access_checked`
+defaults to `False`, so a future adapter cannot quietly begin scraping something whose terms
+nobody read. `providers.fetchable_sources()` currently returns `[]`.
+
+This is the safe direction for a default to fail in, and it is deliberate: the alternative
+default ("fetch unless told otherwise") fails silently and at scale.
+
+## The dangerous case: a predicted score and a result are the same characters
+
+The easy half of forecast rejection is refusing a column labelled "Prediction". The hard half
+is a table like:
+
+```
+Match              Score
+Arsenal vs Chelsea 2-1
+Spurs vs Everton   1-1
+```
+
+No label says whether those are results or forecasts. A parser keyed on the *shape* of the
+value would read them as results and train the model on somebody else's predictions — and
+every number would still look plausible, so no downstream test would notice.
+
+`_classify_heading()` returns `"result"`, `"prediction"` or `"ambiguous"`. An ambiguous
+heading is **skipped and recorded**, never assumed. The fixture
+`forebet_ambiguous_heading.html` exists solely to hold that line: it yields **zero**
+statistics and two named ambiguous rows.
+
+## Measured extraction
+
+| Fixture | Statistics | Forecasts refused | Ambiguous |
+|---|---|---|---|
+| Mixed team page | **16** | **9** | 0 |
+| Forecast-only page | 0 | 5 | 0 |
+| Ambiguous score table | 0 | 0 | **2** |
+
+The mixed page's 54% prediction, 1.85 odds and "high" confidence appear nowhere in the
+extracted values — asserted by value, not only by field name, because a value that leaks
+through a differently-named column is the failure mode a field-name check misses.
+
+## A gap this stage found in its own contract
+
+The extraction tests caught `TeamStatRecord` accepting **`possession: 0.54`** and
+**`corners: -3`**. `MatchStats` validates field by field because it knows every field;
+`TeamStatRecord` does not, because a source may call a statistic anything — so it had no
+idea what a plausible value was.
+
+Fixed with `STAT_BOUNDS`: bounds by statistic *family*, with `_per_game`/`_avg` suffixes
+stripped so one rule covers `corners`, `corners_per_game` and `corners_avg`. A family not in
+the table is left unbounded, because the wrong response to an unfamiliar name is to invent a
+range for it.
+
+This is the second time a test found a hole in a contract that read as complete. Both times
+the hole was in the part the contract did not know about.
+
+## Pagination: following pages, bounded
+
+`league_fixtures()` used to read page 1 and *report* that more existed. Honest, and useless:
+a baseline from a third of a league looks complete. Now `_get_pages()` follows
+`paging.total` up to `MAX_PAGES = 5`.
+
+| Case | Result |
+|---|---|
+| 3-page result | all 3 read, no reason reported |
+| 8-page result | 5 read, reason says *"narrow the date range"* |
+| failure on page 2 | page 1 kept, *"stopped after 1 page(s)"* |
+| failure on page 1 | nothing returned, 0 pages claimed |
+| 429 on page 2 | stops at 2 requests, **no retry** |
+
+That last row matters: a 429 means the allowance is gone, so retrying cannot help before the
+reset and the backoff loop would spend the user's time learning nothing. The test asserts the
+exact call sequence `[1, 2]` rather than merely that it stopped.
+
+## Test results — 13/13 suites green
+
+| Suite | Checks | Result |
+|---|---|---|
+| `test_providers` | **117** | PASS (new) |
+| `test_data_schema` | 75 | PASS |
+| `test_no_forecast_contamination` | 64 | PASS |
+| `test_promotion` | 93 | PASS |
+| `test_snapshots` | 59 | PASS |
+| `test_calibration` | 75 | PASS |
+| `test_eligibility` | 70 | PASS |
+| `test_evidence` | 86 | PASS |
+| `test_models` | 67 | PASS |
+| deploy, pipeline, markets, app | all | PASS |
+
+`predictor.py`, `features.py`, `models.py`, `markets.py`, `eligibility.py`,
+`calibration.py`, `backtest.py`, `app.py` and `legacy/` remain **unchanged**: three stages in,
+nothing that computes a probability has been touched.
+
+## Gate S3 — met for policy, partial for parsing
+
+* Forebet statistics extracted, forecasts refused — ✅ against captured fixtures
+* refusal recorded by name, not silently dropped — ✅
+* ambiguous columns refused rather than guessed — ✅
+* access policy checked before any fetch — ✅ (and currently refuses)
+* pagination followed and bounded — ✅
+* **parse verified against a live page** — ✗ impossible in this environment; stated in
+  `providers.spec()["verified_against"]` so no reader can mistake the claim

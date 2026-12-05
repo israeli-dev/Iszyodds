@@ -51,7 +51,8 @@ class FakeProvider:
         out.sort(key=lambda f: f["kickoff_utc"] or "", reverse=True)
         return out, ""
 
-    def league_fixtures(self, league_id, season, before=None, after=None, only_finished=False):
+    def league_fixtures(self, league_id, season, before=None, after=None,
+                        only_finished=False):
         self.calls["league"] += 1
         out = [real.map_fixture(r) for r in self.rows if r["league"]["id"] == int(league_id)]
         if before:

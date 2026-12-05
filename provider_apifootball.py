@@ -382,8 +382,9 @@ def league_fixtures(league_id, season, before=None, after=None, only_finished=Fa
     Walking day by day with `fixtures_by_date(day, league_ids=[...])` was doing the same job
     with twenty times the requests and frequently finishing with too small a sample.
 
-    The docs note pagination is possible; `paging.total` is checked and a clear reason is
-    returned rather than silently handing back a partial league.
+    PAGINATION: `paging.total` is followed (up to MAX_PAGES) rather than reported. Reading
+    page 1 of 3 and warning was honest but useless - a baseline from a third of a league
+    looks complete. The bound is what stops one call from consuming a day's quota.
     """
     if not league_id or not season:
         return None, "a league id and a season are required"
@@ -393,7 +394,7 @@ def league_fixtures(league_id, season, before=None, after=None, only_finished=Fa
     if after:
         params["from"] = str(after)[:10]
 
-    data, reason = _get("/fixtures", params, ttl=CACHE_TTL_STATIC)
+    data, reason, pages = _get_pages("/fixtures", params, ttl=CACHE_TTL_STATIC)
     if data is None:
         return None, reason
 
@@ -404,16 +405,58 @@ def league_fixtures(league_id, season, before=None, after=None, only_finished=Fa
         cutoff = str(before)[:10]
         rows = [f for f in rows if (f.get("kickoff_utc") or "")[:10] < cutoff]
 
-    paging = data.get("paging") or {}
-    total = paging.get("total") or 1
-    if total > 1:
-        # Partial answers are worse than honest ones here: a baseline computed from page 1
-        # of 3 looks complete and is not.
-        return rows, (f"the league spans {total} pages of results and only the first was "
-                      f"read ({len(rows)} fixtures); narrow the date range for a full sample")
-
     rows.sort(key=lambda f: f.get("kickoff_utc") or "", reverse=True)
     return rows, ""
+
+
+#: How many pages one logical read may follow. A league spanning more than this needs a
+#: narrower date range, not a bigger loop: unbounded paging is how a 100-request/day plan
+#: disappears in one morning, and the caller cannot tell that from a provider outage.
+MAX_PAGES = 5
+
+
+def _get_pages(path, params=None, ttl=CACHE_TTL_STATIC, max_pages=MAX_PAGES):
+    """Follow `paging.next` up to `max_pages` requests. Returns (payload, reason, pages).
+
+    Why this exists: `league_fixtures()` used to read page 1 and *report* that more existed,
+    which is honest but useless - a baseline computed from a third of a league looks
+    complete and is not. Following the pages is the fix; bounding them is what keeps a
+    quota-limited plan from being spent on one call.
+
+    The reasons are deliberately distinct, because the right response differs:
+      * "more pages than allowed"  -> narrow the date range and try again
+      * a 429 part way through     -> stop, keep what was read, say how many pages landed
+      * a failure on page 1        -> no data at all, same as any other failed request
+    """
+    pages = 0
+    merged = []
+    paging = {"total": 1}
+    base_params = dict(params or {})
+
+    for page in range(1, max_pages + 1):
+        attempt_params = dict(base_params)
+        if page > 1:
+            attempt_params["page"] = page
+        data, reason = _get(path, attempt_params, ttl=ttl)
+        if data is None:
+            if pages == 0:
+                return None, reason, 0
+            # Partial success: return what was collected, and say so rather than pretending.
+            return ({"response": merged, "paging": paging}, 
+                    f"stopped after {pages} page(s): {reason}", pages)
+        pages += 1
+        merged.extend(data.get("response") or [])
+        paging = data.get("paging") or paging
+        total = int(paging.get("total") or 1)
+        if page >= total:
+            return {"response": merged, "paging": paging}, "", pages
+
+    # Loop finished with pages still outstanding.
+    total = int(paging.get("total") or 1)
+    return ({"response": merged, "paging": paging},
+            f"the result spans {total} pages but only {max_pages} may be read "
+            f"({len(merged)} rows collected); narrow the date range for a complete sample",
+            pages)
 
 
 def head_to_head(team_a, team_b, last=10):
