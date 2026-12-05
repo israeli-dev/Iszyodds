@@ -42,6 +42,7 @@ LOCAL_MODULES = {
     "provider_apifootball", "canonical", "features", "gemini_extract", "predictor", "explain",
     "pipeline", "backtest", "validation", "acquisition", "markets", "models",
     "evidence", "eligibility", "calibration", "snapshots", "promotion", "no_forecast_contamination", "data_schema", "providers",
+    "config",
     "data_schema", "providers", "test_providers", "features",
 }
 
@@ -276,6 +277,21 @@ def main() -> int:
         # The rule that stops a language model relabelling its own output as verified.
         check(evidence.is_usable(evidence.CONFLICTED) is False,
               "a conflicted value can never be used as model input")
+
+        # ---- configuration: no secret may be committed, and none may be assumed ----
+        import config as _config
+        check(_config.google_key() is None or isinstance(_config.google_key(), str),
+              "the key lookup returns a string or nothing, never raises")
+        check(_config.google_key_source() in (None, "environment", "secrets.toml", "streamlit"),
+              "the reported source is one of the three supported places")
+        _described = str(_config.describe())
+        for _marker in ("AIzaSy", "sk-live", "gsk_"):
+            check(_marker not in _described,
+                  f"describe() does not disclose a credential ({_marker})")
+        check(all(isinstance(m, str) and m for m in _config.gemini_models()),
+              "the model list is a list of names")
+        check(len(_config.gemini_models()) >= 1,
+              "at least one model is configured, so a default deploy can answer")
 
         # ---- Gemini extraction must not be able to predict, or to block a prediction ----
         import gemini_extract as _gx

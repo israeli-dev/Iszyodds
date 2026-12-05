@@ -28,38 +28,33 @@ is deliberately blunt - a rejected explanation costs nothing, a fabricated one c
 from __future__ import annotations
 
 import json
-import os
-import pathlib
 import re
 
 import requests
 
+import config
+
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
-EXPLAIN_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+
+#: The models to try, in order. Read from `config` so the list is a deployment setting rather
+#: than a constant: Google retires model IDs, and a retired ID in source turns a routine
+#: change into a code edit and reports the failure as a bare HTTP 404.
+def EXPLAIN_MODELS():
+    return config.gemini_models()
+
+
 TIMEOUT = 25
 MAX_SENTENCES = 4
 
 
 def gemini_key():
-    """Read the Gemini key from Streamlit secrets, env, or secrets.toml text."""
-    key = None
-    try:
-        import streamlit as st
-        key = st.secrets.get("GOOGLE_API_KEY") or st.secrets.get("GEMINI_API_KEY")
-    except Exception:
-        pass
-    key = key or os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
-    if not key:
-        try:
-            p = pathlib.Path(".streamlit/secrets.toml")
-            if p.exists():
-                txt = p.read_text()
-                m = re.search(r'(?:GOOGLE_API_KEY|GEMINI_API_KEY)\s*=\s*"([^"]+)"', txt)
-                if m:
-                    key = m.group(1)
-        except Exception:
-            pass
-    return (key or "").strip() or None
+    """The Gemini key, from `config` - env, then Streamlit secrets, then secrets.toml.
+
+    Kept as a thin alias because several call sites and the UI already use this name. The
+    lookup itself lives in `config` so there is one precedence order in the system, parsed by
+    `tomllib` rather than by a regex that could not tell a comment from a setting.
+    """
+    return config.google_key()
 
 
 def _payload(prediction, fixture=None):
@@ -139,18 +134,38 @@ def validate_explanation(text, payload):
     return True, ""
 
 
+def redact(text, key=None):
+    """Remove a credential from a string before it can reach a log or a user.
+
+    The HTTP library puts the FULL request URL into its exception messages, so a key in a
+    `?key=` parameter ends up in a terminal, a screenshot, or a bug report the moment a network
+    call fails. Belt: the key is no longer in the URL. Braces: this.
+    """
+    out = str(text)
+    secret = key or gemini_key()
+    if secret:
+        out = out.replace(secret, "<redacted>")
+    return out
+
+
 def _call_gemini(key, model, prompt):
-    """One Gemini generateContent call. Returns (text, note)."""
-    url = f"{GEMINI_BASE}/{model}:generateContent?key={key}"
+    """One Gemini generateContent call. Returns (text, note).
+
+    The key travels in the `x-goog-api-key` header rather than a `?key=` query parameter, so it
+    is not part of any URL that a library exception or proxy log can quote back.
+    """
+    url = f"{GEMINI_BASE}/{model}:generateContent"
     body = {
         "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 0.3, "maxOutputTokens": 400},
     }
     try:
-        r = requests.post(url, json=body, timeout=TIMEOUT)
+        r = requests.post(url, json=body, timeout=TIMEOUT,
+                          headers={"x-goog-api-key": key,
+                                   "Content-Type": "application/json"})
     except Exception as e:
-        return None, f"network error: {e}"
+        return None, f"network error: {redact(e, key)}"
     if r.status_code == 429:
         return None, "quota exhausted (HTTP 429)"
     if r.status_code == 404:
@@ -183,7 +198,7 @@ def explain(prediction, fixture=None, key=None):
               + json.dumps(payload, indent=2))
 
     notes = []
-    for model in EXPLAIN_MODELS:
+    for model in EXPLAIN_MODELS():
         text, note = _call_gemini(key, model, prompt)
         if text is None:
             notes.append(f"{model}: {note}")

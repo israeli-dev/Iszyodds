@@ -56,21 +56,27 @@ import re
 import canonical
 import data_schema
 
-#: Read through `explain` so there is ONE place a credential is looked for, and this module
-#: never needs its own copy of the search order (streamlit secrets, env, secrets.toml).
+#: Read through `config` so there is ONE place a credential is looked for, and one precedence
+#: order (env > Streamlit secrets > secrets.toml), parsed by `tomllib`. A regex over the file
+#: text could not tell a commented-out key from a live one.
+import config
+
 try:                                        # pragma: no cover - import shape only
-    from explain import gemini_key, GEMINI_BASE
+    from explain import GEMINI_BASE
 except Exception:                           # pragma: no cover
     GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
-    def gemini_key():
-        return None
+
+def gemini_key():
+    """The Gemini key, resolved by `config`. Indirection kept so tests can patch one name."""
+    return config.google_key()
 
 
 #: Extraction wants the most literal model available. Tried in order; the first to answer with
-#: a usable payload wins. Kept separate from EXPLAIN_MODELS because the two tasks have different
-#: failure modes worth reporting separately.
-EXTRACT_MODELS = ("gemini-3.8-flash", "gemini-3.5-flash-lite")
+#: a usable payload wins. Read from `config` so the list is a deployment setting, not a
+#: constant - a retired model ID must not require a code change to recover from.
+def extract_models():
+    return config.gemini_models()
 
 TIMEOUT = 30
 
@@ -145,13 +151,33 @@ def build_prompt(html, hints=None):
 TRANSPORT = None
 
 
+def _redact(text, key=None):
+    """Remove a credential from any string before it can reach a log or a user.
+
+    Needed because the underlying HTTP library puts the FULL request URL in its exception
+    messages. With the key in a query string, an SSL or DNS failure printed
+    `...generateContent?key=AIza...` into the terminal - the credential, in an error message,
+    in a screenshot. Redaction is the second line of defence; `_call_gemini` no longer puts the
+    key in a URL at all, because a value that is never in the string cannot leak from it.
+    """
+    out = str(text)
+    secret = key or gemini_key()
+    if secret:
+        out = out.replace(secret, "<redacted>")
+    return out
+
+
 def _call_gemini(key, model, system, prompt):
     """One generateContent call. Returns (text, note); text is None on any failure.
+
+    The key travels in the `x-goog-api-key` HEADER rather than a `?key=` query parameter. Both
+    are accepted by the API; only the header keeps the credential out of the URL, and therefore
+    out of every library exception, proxy log and `requests` repr that quotes the URL.
 
     Deliberately never raises: extraction is an optional enrichment and must not be able to
     take down a caller that would otherwise produce a prediction.
     """
-    url = f"{GEMINI_BASE}/{model}:generateContent?key={key}"
+    url = f"{GEMINI_BASE}/{model}:generateContent"
     body = {
         "systemInstruction": {"parts": [{"text": system}]},
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
@@ -165,9 +191,11 @@ def _call_gemini(key, model, system, prompt):
     except Exception as exc:                 # pragma: no cover - import shape only
         return None, f"requests unavailable: {exc}"
     try:
-        response = requests.post(url, json=body, timeout=TIMEOUT)
+        response = requests.post(url, json=body, timeout=TIMEOUT,
+                                 headers={"x-goog-api-key": key,
+                                          "Content-Type": "application/json"})
     except Exception as exc:
-        return None, f"network error: {exc}"
+        return None, f"network error: {_redact(exc, key)}"
     if response.status_code == 429:
         return None, "quota exhausted (HTTP 429)"
     if response.status_code in (401, 403):
@@ -454,7 +482,7 @@ def extract_statistics(html, hints=None, key=None, models=None):
     on without the numbers.
     """
     hints = hints or {}
-    models = tuple(models or EXTRACT_MODELS)
+    models = tuple(models or extract_models())
 
     if not html or not str(html).strip():
         outcome = Outcome()
@@ -501,6 +529,49 @@ def extract_statistics(html, hints=None, key=None, models=None):
     return outcome
 
 
+def check_live(key=None, models=None):
+    """Ask each configured model for a trivial extraction and report what happened.
+
+    This is the one seam the test suite cannot close: no test in this repository has ever made a
+    real call, because the environment has no credential and no route to the API. Rather than
+    leave "does a real call return something we accept?" unanswered, this function answers it
+    in one command::
+
+        python gemini_extract.py --check
+
+    Returns {"ok", "models": [{"model", "ok", "reason"}], "reason"}. It reports which models
+    answered and, for each failure, the specific cause - a rejected key, a retired model ID, an
+    exhausted quota - because those need different fixes and a bare 404 does not distinguish
+    them.
+    """
+    key = key or gemini_key()
+    if not key:
+        return {"ok": False, "models": [],
+                "reason": "no GOOGLE_API_KEY configured - nothing to check"}
+
+    models = tuple(models or extract_models())
+    # A prompt small enough to cost almost nothing and answerable without any page: the point is
+    # to test the credential and the model name, not the extraction quality.
+    probe = 'Return JSON only: {"statistics": [], "not_shown": []}'
+    results = []
+    for model in models:
+        outcome = extract_statistics(probe, {}, key=key, models=(model,))
+        # An empty statistics list is a SUCCESSFUL call: the reply validated and parsed, it just
+        # had nothing to report. So the test is "did a reply arrive and parse", which is
+        # outcome.ok, plus the specific empty-but-valid replies. Only a transport or parse
+        # failure counts as a failure here.
+        __reason = outcome.reason or ""
+        answered = outcome.ok or any(marker in __reason for marker in (
+            "no usable statistics", "page yielded no statistics", "yielded no statistics"))
+        results.append({"model": model, "ok": answered,
+                        "reason": "" if answered else (outcome.reason or "no answer")})
+        if answered:
+            return {"ok": True, "models": results, "reason": ""}
+
+    return {"ok": False, "models": results,
+            "reason": "; ".join(f"{r['model']}: {r['reason']}" for r in results)}
+
+
 # ---------------------------------------------------------------------------
 # Contract, as data
 # ---------------------------------------------------------------------------
@@ -508,7 +579,7 @@ def extract_statistics(html, hints=None, key=None, models=None):
 def spec():
     """The extraction contract, so tests and docs assert against one object."""
     return {
-        "models": list(EXTRACT_MODELS),
+        "models": list(extract_models()),
         "allowed_statistics": list(ALLOWED_STATISTICS),
         "source_label": SOURCE_LABEL,
         "predicts": False,
@@ -527,8 +598,22 @@ def _cli(argv=None):
     import pathlib
 
     parser = argparse.ArgumentParser(description="Extract statistics from a captured page.")
-    parser.add_argument("--html", required=True, help="path to a saved HTML page")
+    parser.add_argument("--html", help="path to a saved HTML page")
+    parser.add_argument("--check", action="store_true",
+                        help="make one trivial live call per model to test the credential")
     args = parser.parse_args(argv)
+
+    if args.check:
+        result = check_live()
+        print(f"live check : {'OK' if result['ok'] else 'FAILED'}")
+        for entry in result["models"]:
+            print(f"  {entry['model']:<26} {'answered' if entry['ok'] else entry['reason']}")
+        if result["reason"]:
+            print(f"  reason: {result['reason']}")
+        return 0 if result["ok"] else 1
+
+    if not args.html:
+        parser.error("either --html or --check is required")
 
     path = pathlib.Path(args.html)
     if not path.exists():

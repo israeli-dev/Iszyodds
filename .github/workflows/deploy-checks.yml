@@ -40,6 +40,10 @@ jobs:
       - name: Market readiness and team fairness
         run: python tests/test_markets.py
 
+      # Credential resolution: env > secrets.toml > Streamlit, with no secret ever disclosed.
+      - name: Configuration and credentials
+        run: python tests/test_config.py
+
       # Gemini-assisted extraction: the forecast gate, the allow-list and the
       # never-blocks-a-prediction guarantee.
       - name: Gemini statistical extraction
