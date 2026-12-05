@@ -42,7 +42,7 @@ LOCAL_MODULES = {
     "provider_apifootball", "canonical", "features", "predictor", "explain",
     "pipeline", "backtest", "validation", "acquisition", "markets", "models",
     "evidence", "eligibility", "calibration", "snapshots", "promotion", "no_forecast_contamination", "data_schema", "providers",
-    "data_schema", "providers", "test_providers",
+    "data_schema", "providers", "test_providers", "features",
 }
 
 # Modules retired in v6.0.0. They still exist under legacy/ for reference, but a top-level
@@ -276,6 +276,19 @@ def main() -> int:
         # The rule that stops a language model relabelling its own output as verified.
         check(evidence.is_usable(evidence.CONFLICTED) is False,
               "a conflicted value can never be used as model input")
+
+        # ---- recency and opponent adjustment ----
+        import features as _features
+        check(_features.OPPONENT_ADJUSTMENT_STRENGTH == 0.0,
+              "opponent adjustment is off by default - it is unvalidated behaviour")
+        check(_features.recency_config()["scheme"] == "linear",
+              "the historical recency scheme is still the default")
+        check(_features._weights(5, scheme="linear")[-1] == _features.RECENCY_MIN_WEIGHT,
+              "the historical linear floor is unchanged")
+        check(len(_features._weights(15, scheme="exponential")) == 15,
+              "a wide window produces a weight for every match")
+        check(min(_features._weights(15, scheme="exponential")) >= _features.RECENCY_FLOOR,
+              "no weight falls below the floor")
 
         # ---- statistical extraction refuses forecasts ----
         import providers as _providers

@@ -48,9 +48,33 @@ import canonical
 SUPPORTED_WINDOWS = (5, 6, 10, 15)
 DEFAULT_WINDOW = 5
 
-# Recency weighting: the most recent match counts most. A simple linear decay (1.0, 0.8,
-# 0.6...) is used rather than half-life decay, because it is easy to explain and to test.
+# Recency weighting.
+#
+# The historical default: linear decay from 1.0 down to RECENCY_MIN_WEIGHT across the window.
+# It is easy to explain and to test, which is why it was chosen - but the 0.4 floor was a
+# hand-picked constant that had never been evaluated against any data. Stage 5 makes the
+# scheme configurable and picks it by walk-forward backtest instead of by preference.
 RECENCY_MIN_WEIGHT = 0.4
+
+#: Recency schemes the engine supports.
+#:
+#: "linear"     weight falls by a constant step: 1.0, 0.82, 0.64, 0.45, 0.40.
+#:              Simple, and it treats every step as equally important.
+#: "exponential" weight falls by a constant RATIO: 1.0, 0.8, 0.64, 0.51, 0.41. The ratio is
+#:              the half-life parameter and is the one that gets backtested, because "a match
+#:              four games ago is worth about half of the most recent one" is a statement with
+#:              a number in it that can be checked.
+#: "none"       every match in the window counts equally - the control. Without it there is
+#:              no way to tell whether recency weighting helps at all.
+RECENCY_SCHEMES = ("none", "linear", "exponential")
+
+#: Ratio applied per step for "exponential". 0.80 means the weight halves every ~3 matches.
+RECENCY_DECAY = 0.80
+
+#: Never let the oldest match fall below this share of the newest. Without a floor, a
+#: 15-match window makes the oldest match irrelevant and the effective sample smaller than
+#: the one that was validated - the model would be reading a 5-match window and calling it 15.
+RECENCY_FLOOR = 0.15
 
 
 def _weighted_mean(values, weights):
@@ -68,12 +92,52 @@ def _weighted_mean(values, weights):
     return sum(v * w for v, w in pairs) / total_w
 
 
-def _weights(n):
-    """Linear recency weights for n observations, newest first."""
+def _weights(n, scheme=None, decay=None, floor=None):
+    """Recency weights for n observations, newest first.
+
+    `scheme` is one of RECENCY_SCHEMES; the default is the historical linear decay, so a
+    caller that does not care gets exactly the behaviour it got before.
+
+    Floors matter more than they look. With a 15-match window and no floor, exponential decay
+    at 0.8 gives the oldest match a weight of 0.035 - indistinguishable from zero. The window
+    would claim fifteen matches of evidence while the model effectively used five, and every
+    sample-size guard downstream would be reading the wrong number.
+    """
+    scheme = scheme or CURRENT_RECENCY["scheme"]
+    decay = RECENCY_DECAY if decay is None else decay
+    floor = RECENCY_FLOOR if floor is None else floor
+
     if n <= 1:
         return [1.0] * n
-    step = (1.0 - RECENCY_MIN_WEIGHT) / (n - 1)
-    return [1.0 - step * i for i in range(n)]
+    if scheme == "none":
+        return [1.0] * n
+    if scheme == "linear":
+        step = (1.0 - RECENCY_MIN_WEIGHT) / (n - 1)
+        return [max(floor, 1.0 - step * i) for i in range(n)]
+    if scheme == "exponential":
+        return [max(floor, decay ** i) for i in range(n)]
+    raise ValueError(f"unknown recency scheme {scheme!r}; expected one of {RECENCY_SCHEMES}")
+
+
+#: The scheme in force. Module-level and mutable so a backtest can compare configurations
+#: without threading a parameter through every function - and so that changing it is a
+#: visible, single assignment rather than a hidden default somewhere.
+CURRENT_RECENCY = {"scheme": "linear", "decay": RECENCY_DECAY, "floor": RECENCY_FLOOR}
+
+
+def set_recency(scheme="linear", decay=None, floor=None):
+    """Switch the recency scheme. Returns the previous configuration so it can be restored."""
+    if scheme not in RECENCY_SCHEMES:
+        raise ValueError(f"unknown recency scheme {scheme!r}")
+    previous = dict(CURRENT_RECENCY)
+    CURRENT_RECENCY.update({"scheme": scheme,
+                            "decay": RECENCY_DECAY if decay is None else decay,
+                            "floor": RECENCY_FLOOR if floor is None else floor})
+    return previous
+
+
+def recency_config():
+    return dict(CURRENT_RECENCY)
 
 
 def _rate(numerator, denominator):
@@ -114,6 +178,13 @@ def match_record(fixture, team_id, stats_by_side=None):
         "fixture_id": fixture.get("provider_fixture_id"),
         "kickoff_utc": fixture.get("kickoff_utc"),
         "venue": side,
+        # WHO the opponent was. Required by the opponent-strength adjustment, and its absence
+        # was silent: the adjustment found nothing to key on, reported "no opponent has a
+        # large enough sample", and passed every record through unadjusted. Without this the
+        # feature is a no-op that looks like it is working.
+        "opponent_id": (fixture.get("away_team_id") if is_home
+                        else fixture.get("home_team_id")),
+        "team_id": team_id,
         "goals_for": gf,
         "goals_against": ga,
         "points": 3 if gf > ga else (1 if gf == ga else 0),
@@ -233,6 +304,146 @@ def form_string(records, n=5):
 
 # ---------- the two-team feature set ----------
 
+# ---------- opponent-strength adjustment (Priority D) ----------
+#
+# THE PROBLEM. A flat average treats "scored 2 against the league leaders" and "scored 2
+# against the bottom side" as the same performance. They are not, and the difference compounds:
+# a team that has played the top six scores less than its true rate, is rated weak, and is then
+# under-rated when it finally meets an ordinary side.
+#
+# THE METHOD. For each historical match, compare what the opponent conceded in that match to
+# what the opponent concedes on average. The ratio is how much easier or harder than normal
+# this fixture was. Dividing the observed goals by that ratio gives a performance expressed
+# against an average opponent.
+#
+#     adjustment  = opponent's goals-conceded average / league average
+#     adjusted GF = observed GF / adjustment        (more goals vs a leaky side counts less)
+#
+# WHAT IT DELIBERATELY IS NOT. It does not use the opponent's CURRENT rating, because that
+# rating is computed from the same matches - an adjustment built from a quantity that already
+# contains the performance it is adjusting double-counts it. The opponent's goals-conceded
+# average is a property of the opponent alone, measured over their own season, so using it
+# here is a single application rather than a loop.
+#
+# AND IT IS OFF BY DEFAULT. An adjustment whose parameter has not been validated against data
+# is a change in shape, not an improvement. Stage 5 measures it by walk-forward backtest and
+# only then decides. `set_opponent_adjustment()` is how the measurement is switched on.
+
+#: The quantity each side is adjusted by. Goals are the default because the model is a
+#: goal-scoring model; adjusting shots would be adjusting a different thing than the one the
+#: Poisson lambda is built from.
+OPPONENT_ADJUSTMENT_FIELD = "goals_against"
+
+#: How far toward the adjusted value to move. 0.0 = off (the historical behaviour), 1.0 = fully
+#: adjusted. A partial value is a hedge: full adjustment doubles the variance of an already
+#: small sample, and half-strength is a defensible compromise when the evidence is thin.
+OPPONENT_ADJUSTMENT_STRENGTH = 0.0
+
+
+def _opponent_averages(records, db_path=None):
+    """Each opponent's goals-conceded average, from the stored season.
+
+    Returns {opponent_id: avg}. A missing or tiny opponent sample yields no entry, and the
+    caller falls back to an unadjusted record rather than inventing an average.
+    """
+    ids = {r.get("opponent_id") for r in records if r.get("opponent_id") is not None}
+    if not ids:
+        return {}
+    placeholders = ",".join("?" for _ in ids)
+    with canonical.connect(db_path) as conn:
+        rows = conn.execute(
+            f"SELECT team_id, SUM(conceded) AS conceded, SUM(played) AS played FROM ("
+            f"  SELECT home_team_id AS team_id, away_goals AS conceded, 1 AS played"
+            f"    FROM fixtures WHERE status='finished' AND home_team_id IN ({placeholders})"
+            f"  UNION ALL"
+            f"  SELECT away_team_id AS team_id, home_goals AS conceded, 1 AS played"
+            f"    FROM fixtures WHERE status='finished' AND away_team_id IN ({placeholders})"
+            f") GROUP BY team_id",
+            tuple(ids) + tuple(ids),
+        ).fetchall()
+
+    out = {}
+    for row in rows:
+        played = row["played"] or 0
+        if played >= OPPONENT_MIN_SAMPLE:
+            out[row["team_id"]] = row["conceded"] / played
+    return out
+
+
+#: An opponent's average must rest on this many matches before it is used as an adjustment.
+#: Below it, the "average" is one freak result and adjusting by it makes the data worse, not
+#: better. Three is the same bar the market registry uses for a team's own record.
+OPPONENT_MIN_SAMPLE = 3
+
+
+def adjust_for_opponents(records, league_average, strength=None, db_path=None):
+    """Express each record's goals against the strength of the opponent faced.
+
+    Returns (adjusted_records, report). The report says how many were adjusted and how many
+    could not be, because "silently unadjusted" is indistinguishable from "adjusted by 1.0"
+    once the number reaches the model.
+    """
+    strength = OPPONENT_ADJUSTMENT_STRENGTH if strength is None else strength
+    if not records or not strength or not league_average:
+        return list(records), {"applied": False, "adjusted": 0, "unadjusted": len(records
+                                                                                 or []),
+                               "reason": "adjustment is off or there is no league average"}
+
+    averages = _opponent_averages(records, db_path=db_path)
+    if not averages:
+        return (list(records),
+                {"applied": False, "adjusted": 0, "unadjusted": len(records),
+                 "reason": "no opponent has a large enough sample to adjust by"})
+
+    out, adjusted, unadjusted = [], 0, 0
+    for record in records:
+        opponent = record.get("opponent_id")
+        opponent_avg = averages.get(opponent)
+        goals_for = record.get("goals_for")
+        goals_against = record.get("goals_against")
+        if opponent_avg is None or goals_for is None or goals_against is None:
+            out.append(record)
+            unadjusted += 1
+            continue
+
+        # How leaky was this opponent relative to the league, in each direction.
+        conceded_ratio = opponent_avg / league_average          # >1 means they concede more
+        # An opponent who concedes a lot makes a goal in that match less impressive; an
+        # opponent who concedes little makes it more impressive. Hence the division.
+        conceded_ratio = min(max(conceded_ratio, OPPONENT_RATIO_CLAMP[0]),
+                             OPPONENT_RATIO_CLAMP[1])
+        attack_factor = 1.0 / conceded_ratio
+        # Symmetrically, goals conceded against a strong attack are less alarming.
+        defence_factor = conceded_ratio
+
+        blended = dict(record)
+        blended["goals_for"] = goals_for * (1.0 - strength + strength * attack_factor)
+        blended["goals_against"] = goals_against * (1.0 - strength + strength * defence_factor)
+        blended["opponent_adjusted"] = True
+        out.append(blended)
+        adjusted += 1
+
+    return out, {"applied": True, "adjusted": adjusted, "unadjusted": unadjusted,
+                 "strength": strength, "league_average": round(league_average, 4),
+                 "reason": ""}
+
+
+#: An opponent whose conceded average is 2.5x or 0.4x the league is clamped. Beyond that the
+#: "average" is usually a sample artefact, and dividing by it throws the adjusted rate
+#: somewhere the model should never see.
+OPPONENT_RATIO_CLAMP = (0.4, 2.5)
+
+
+def set_opponent_adjustment(strength=0.0):
+    """Switch the opponent adjustment on or off. Returns the previous strength."""
+    global OPPONENT_ADJUSTMENT_STRENGTH
+    if not (0.0 <= strength <= 1.0):
+        raise ValueError("opponent adjustment strength must be between 0.0 and 1.0")
+    previous = OPPONENT_ADJUSTMENT_STRENGTH
+    OPPONENT_ADJUSTMENT_STRENGTH = float(strength)
+    return previous
+
+
 def team_features(team_id, venue, before, window=DEFAULT_WINDOW, league_id=None,
                   exclude_fixture=None, db_path=None, with_stats=True):
     """Features for one team in one venue, as of `before` (exclusive).
@@ -255,8 +466,18 @@ def team_features(team_id, venue, before, window=DEFAULT_WINDOW, league_id=None,
         if rec:
             records.append(rec)
 
+    # Opponent adjustment happens BEFORE aggregation, because the point is to change what is
+    # averaged rather than to correct the average afterwards. When it is off (the default) this
+    # is a pass-through and the numbers are identical to the historical behaviour.
+    adjustment = {"applied": False, "reason": "off"}
+    if OPPONENT_ADJUSTMENT_STRENGTH > 0 and records:
+        baseline_avg = league_conceded_average(league_id, db_path=db_path)
+        records, adjustment = adjust_for_opponents(
+            records, baseline_avg, db_path=db_path)
+
     block = aggregate(records, label=f"last_{window}_{venue}")
     block.update({
+        "opponent_adjustment": adjustment,
         "team_id": team_id,
         "venue": venue,
         "requested_window": window,
@@ -270,6 +491,25 @@ def team_features(team_id, venue, before, window=DEFAULT_WINDOW, league_id=None,
                  [f"only {len(records)} of {window} requested matches available"],
     })
     return block
+
+
+def league_conceded_average(league_id, db_path=None):
+    """Goals conceded per team per match across the competition so far.
+
+    This is the natural yardstick for the opponent adjustment: if an opponent concedes more
+    than this, a goal against them was cheaper than one against an average side.
+    """
+    with canonical.connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT AVG(away_goals) AS home_conceded, AVG(home_goals) AS away_conceded, "
+            "       COUNT(*) AS n FROM fixtures "
+            "WHERE status='finished' AND league_id=? "
+            "  AND home_goals IS NOT NULL AND away_goals IS NOT NULL",
+            (int(league_id) if league_id is not None else None,),
+        ).fetchone()
+    if not row or not row["n"]:
+        return None
+    return (row["home_conceded"] + row["away_conceded"]) / 2.0
 
 
 def league_baseline(league_id, season, db_path=None, sample_limit=400):
