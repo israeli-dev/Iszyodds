@@ -422,8 +422,7 @@ def predict(features, window=None):
     # ------------------------------------------------------------------
     by_market, match_state = market_registry.assess_all(features)
     usable = {name: m for name, m in by_market.items()
-              if m["state"] in (market_registry.READY,
-                                market_registry.READY_WITH_LIMITATIONS)}
+              if m["state"] in market_registry.USABLE_STATES}
     blocked = {name: m for name, m in by_market.items() if name not in usable}
     base["market_readiness"] = by_market
     base["match_state"] = match_state
@@ -438,9 +437,7 @@ def predict(features, window=None):
     # teams' goal records and a league baseline. If those are missing there is no matrix to
     # compute, and the reason is taken from the market registry so it names the exact gap.
     core = ("1x2", "total_goals", "btts", "correct_score")
-    if not any(by_market[m]["state"] in (market_registry.READY,
-                                         market_registry.READY_WITH_LIMITATIONS)
-               for m in core):
+    if not any(by_market[m]["state"] in market_registry.USABLE_STATES for m in core):
         reasons = [by_market[m]["reason"] for m in core]
         # Prefer the most specific: a missing baseline is a different problem from a
         # missing team record, and the user should be told which one it is.

@@ -455,7 +455,7 @@ def main():
         check(not canonical.is_forecast_field(name),
               f"our own market name '{name}' is not mistaken for a forecast")
     outcome = snapshots_gate({"markets_issued": list(markets.ISSUED),
-                              "match_state": "PARTIALLY_READY"})
+                              "match_state": "LIMITED"})
     check(outcome["ok"] is True, "the engine's own output shape passes the gate")
 
     # (d) And the statistics we do accept are still accepted.

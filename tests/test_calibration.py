@@ -62,7 +62,7 @@ sample = {
     "probabilities": {"home_win": 0.62, "draw": 0.22, "away_win": 0.16},
     "completeness": {"percent": 100.0},
     "disagreement": {"available": True, "level": "moderate", "max_spread": 0.09},
-    "match_state": "PARTIALLY_READY",
+    "match_state": "LIMITED",
     "markets_ready": ["1x2", "btts"],
     "market_readiness": {"1x2": {}, "btts": {}, "corners": {}},
     "evidence": {"summary": {"verified_share": 0.6, "conflicted": 0}},
@@ -102,7 +102,7 @@ section("2. A high probability with thin data is reported as exactly that")
 thin = {
     "probabilities": {"home_win": 0.72, "draw": 0.16, "away_win": 0.12},
     "completeness": {"percent": 33.3, "missing": ["home shot detail", "away shot detail"]},
-    "match_state": "PARTIALLY_READY",
+    "match_state": "LIMITED",
     "market_readiness": {"1x2": {}},
     "markets_ready": ["1x2"],
     "evidence": {"summary": {"verified_share": 0.2, "conflicted": 0}},

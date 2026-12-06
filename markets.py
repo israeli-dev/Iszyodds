@@ -22,16 +22,38 @@ A market is therefore a small declaration:
 
 The readiness check then answers one question per market, independently.
 
-THE FIVE STATES
----------------
-READY                 every required input present, sample size adequate
-READY_WITH_LIMITATIONS required inputs present, some optional ones missing
-PARTIALLY_READY       (match-level only) some markets ready, others not
-NOT_READY             required inputs missing, with the reason named
-ABSTAIN               inputs present but the model declines (too small a sample, disagreement)
+THE FOUR STATES
+--------------
+The assignment names four, and this module now speaks exactly those:
+
+    READY              every required input present and adequate
+    LIMITED            usable, but on incomplete inputs - some optional evidence is missing,
+                       or the sample is thinner than the market wants
+    INSUFFICIENT_DATA  the inputs exist but there are too few of them to be a rate
+    UNAVAILABLE        the required evidence is not published at all, and no amount of
+                       waiting will produce it
+
+The distinction between the last two is the one worth having. `INSUFFICIENT_DATA` is a
+statement about *how much* we have and it has an expiry: more matches will fix it.
+`UNAVAILABLE` is a statement about *what exists* and it does not: a provider that never
+publishes corner counts will never publish them for this competition. A user who reads
+"not ready" cannot tell those apart, and will keep waiting for the second one to resolve.
 
 Note what readiness is NOT: it is not confidence in the outcome. A perfectly ready market
 can still be a coin flip. Keeping those two ideas apart is the point of Phase 10.
+
+AND IT IS NOT ISSUANCE. A market can be READY - the evidence is there - while no probability
+has ever been computed for it, because no model exists for it yet. `issued` is a separate
+field on every assessment, and the UI shows the two columns apart. Merging them is how the
+engine came to advertise nine markets while publishing four.
+
+THESE ARE THE ONLY STATE NAMES
+-----------------------------
+`PARTIALLY_READY` is gone. It described the MATCH rather than a market, and it said nothing a
+reader could act on: "some of this fixture can be predicted and some cannot" is true of almost
+every real fixture, so it distinguished nothing. The match-level answer is now given by the
+count of ready markets plus the issued list, which is the information the old state was
+standing in for.
 """
 
 from __future__ import annotations
@@ -39,10 +61,17 @@ from __future__ import annotations
 import eligibility
 
 READY = "READY"
-READY_WITH_LIMITATIONS = "READY_WITH_LIMITATIONS"
-PARTIALLY_READY = "PARTIALLY_READY"
-NOT_READY = "NOT_READY"
-ABSTAIN = "ABSTAIN"
+LIMITED = "LIMITED"
+INSUFFICIENT_DATA = "INSUFFICIENT_DATA"
+UNAVAILABLE = "UNAVAILABLE"
+
+#: The complete set, in the order a reader should think about them: best first, then
+#: degrading. Anything outside this tuple is a bug, and `assess_market` is the only producer.
+STATES = (READY, LIMITED, INSUFFICIENT_DATA, UNAVAILABLE)
+
+#: States in which a probability could be shown if a model existed for the market. Named once
+#: so the three places that used to spell out `(READY, READY_WITH_LIMITATIONS)` cannot drift.
+USABLE_STATES = (READY, LIMITED)
 
 # Feature names used by the requirements below. They refer to keys produced by
 # features.team_features(), so the registry and the feature layer cannot drift apart
@@ -180,14 +209,21 @@ def assess_market(name, feature_set):
     """
     spec = MARKETS.get(name)
     if spec is None:
-        return {"market": name, "state": NOT_READY, "reason": "unknown market",
-                "missing": [], "label": name}
+        return {"market": name, "state": UNAVAILABLE, "reason": "unknown market",
+                "missing": [], "label": name, "structural": True, "side_missing": []}
 
     home = (feature_set or {}).get("home") or {}
     away = (feature_set or {}).get("away") or {}
     baseline = (feature_set or {}).get("league_baseline") or {}
 
     missing, optional_missing = [], []
+    #: Required features whose absence is structural rather than a sample-size problem. These
+    #: make a market UNAVAILABLE rather than INSUFFICIENT_DATA.
+    absent_from_provider = []
+    #: Required features only ONE side is missing. "Nobody publishes corners" and "we hold no
+    #: corners for the away team" are both absences, but only the first is unfixable, and the
+    #: fixture-level state has to be able to tell them apart - see `assess_all`.
+    half_paired = []
 
     for feature in spec["required"]:
         if feature == BASELINE:
@@ -206,6 +242,13 @@ def assess_market(name, feature_set):
         pair = eligibility.pair_status(home, away, feature)
         if not pair["usable"]:
             missing.append(pair["reason"])
+            # "not published for either team" is a statement about the provider, not about
+            # how much history we happen to hold. That is the difference between a market
+            # that will never work here and one that needs another fortnight of matches.
+            if "not published for either team" in pair["reason"]:
+                absent_from_provider.append(feature)
+            elif "not published for the" in pair["reason"]:
+                half_paired.append(feature)
 
     for feature in spec["optional"]:
         if feature == BASELINE:
@@ -222,23 +265,36 @@ def assess_market(name, feature_set):
         n = 0
 
     if missing:
-        return {"market": name, "label": spec["label"], "state": NOT_READY,
-                "reason": "missing required evidence: " + ", ".join(missing),
-                "missing": missing, "sample": n}
+        # Required evidence the provider never publishes cannot be waited for. Saying
+        # "insufficient data" there would tell the user to come back later, when nothing
+        # will have changed.
+        structural = bool(absent_from_provider) and len(absent_from_provider) == len(
+            [f for f in spec["required"] if f != BASELINE])
+        state = UNAVAILABLE if structural else INSUFFICIENT_DATA
+        reason = ("required evidence is not published by the provider: "
+                  if structural else "required evidence is missing: ") + ", ".join(missing)
+        return {"market": name, "label": spec["label"], "state": state,
+                "reason": reason, "missing": missing, "sample": n,
+                "structural": structural, "side_missing": sorted(set(half_paired))}
 
     if n < spec["min_matches"]:
-        return {"market": name, "label": spec["label"], "state": ABSTAIN,
+        # Inputs exist, there are just too few. This one HAS an expiry, and the reason says
+        # how much is missing so the user can tell it apart from a structural absence.
+        return {"market": name, "label": spec["label"], "state": INSUFFICIENT_DATA,
                 "reason": f"only {n} qualifying match(es); this market needs "
                           f"{spec['min_matches']}",
-                "missing": [], "sample": n}
+                "missing": [], "sample": n, "structural": False,
+                "side_missing": [], "needed": spec["min_matches"] - n}
 
     if optional_missing:
-        return {"market": name, "label": spec["label"], "state": READY_WITH_LIMITATIONS,
+        return {"market": name, "label": spec["label"], "state": LIMITED,
                 "reason": "available, without: " + ", ".join(optional_missing),
-                "missing": [], "optional_missing": optional_missing, "sample": n}
+                "missing": [], "optional_missing": optional_missing, "sample": n,
+                "structural": False, "side_missing": []}
 
     return {"market": name, "label": spec["label"], "state": READY,
-            "reason": spec["why"], "missing": [], "sample": n}
+            "reason": spec["why"], "missing": [], "sample": n, "structural": False,
+            "side_missing": []}
 
 
 def is_issued(name):
@@ -254,31 +310,57 @@ def is_issued(name):
 def assess_all(feature_set):
     """Assess every registered market. Returns (by_market, match_state).
 
-    The match state is PARTIALLY_READY when some markets work and others do not - which is
-    the normal case, and the one the old design could not express.
+    `match_state` is a single word summarising what the fixture can show, and it is one of the
+    four market states so a UI can colour it with the same palette. It answers "can the user
+    read a probability for this match at all", which is NOT the same question as "is the
+    evidence sufficient":
+
+        READY       at least one market is issued with full evidence
+        LIMITED     at least one market is issued, but only on incomplete inputs
+        INSUFFICIENT_DATA  nothing is issued and every gap could close on its own - either
+                    more matches, or evidence we simply have not collected yet
+        UNAVAILABLE nothing is issued and every blocked market is blocked for a reason no
+                    amount of waiting changes: the provider does not publish the evidence
+
+    The old single value was `PARTIALLY_READY`, which was true of nearly every fixture and
+    therefore told a reader nothing. These four say what to do next: wait, look elsewhere, or
+    nothing - it is working.
+
+    The first draft of this rule said UNAVAILABLE whenever ANY market was structural, and it
+    was wrong in a way worth recording. A fixture with two matches of form and no shot
+    statistics has one gap the calendar will fix and one it never will; calling that fixture
+    "unavailable" tells the reader the opposite of what is true. The fixture is only
+    unavailable when waiting cannot help with ANY of it, and that is what the `any`/`all`
+    below encode.
     """
     by_market = {name: assess_market(name, feature_set) for name in MARKETS}
 
-    # Annotate each market with whether a number can actually be produced. "ready" alone
-    # says the evidence suffices; only READY + issued means the user will see a probability.
+    # Annotate each market with whether a number can actually be produced. Readiness alone
+    # says the evidence suffices; only a usable state AND issued means the user sees a number.
     for name, entry in by_market.items():
         entry["issued"] = is_issued(name)
-        if entry["state"] in (READY, READY_WITH_LIMITATIONS) and not entry["issued"]:
+        if entry["state"] in USABLE_STATES and not entry["issued"]:
             entry["reason"] = ("evidence is sufficient, but no model computes this market "
                                "yet - so no number is published")
 
-    usable = [m for m in by_market.values() if m["state"] in (READY, READY_WITH_LIMITATIONS)]
+    usable = [m for m in by_market.values() if m["state"] in USABLE_STATES]
     issued = [m for m in usable if m["issued"]]
 
-    # The match state describes what the USER GETS, so it counts issued markets, not
-    # merely supported ones. A fixture whose only supportable markets are unissued ones is
-    # NOT_READY in the sense that matters: there is nothing to show.
-    if not issued:
-        match_state = NOT_READY
-    elif len(issued) == len(MARKETS):
-        match_state = READY
+    if issued:
+        match_state = READY if all(m["state"] == READY for m in issued) else LIMITED
     else:
-        match_state = PARTIALLY_READY
+        # Nothing is issued, so the question is only *why*, and the two states already carry
+        # the answer: UNAVAILABLE means the provider does not publish the evidence, while
+        # INSUFFICIENT_DATA means we are merely short of it - a thin sample, an unusable
+        # baseline, or a feature we hold for one team but not the other. Those last ones are
+        # fixable by acquisition, which is why `side_missing` is recorded per market and
+        # surfaced in the reason: an absent away-team shot count is a different fact from a
+        # provider that has never published shots, even though both block the same market.
+        permanent = [m for m in by_market.values() if m["state"] == UNAVAILABLE]
+        temporary = [m for m in by_market.values() if m["state"] == INSUFFICIENT_DATA]
+        # Unavailable only when every blocked market is blocked forever. One fixable gap
+        # makes the fixture insufficient rather than hopeless.
+        match_state = UNAVAILABLE if permanent and not temporary else INSUFFICIENT_DATA
     return by_market, match_state
 
 
@@ -286,8 +368,7 @@ def ready_markets(feature_set):
     """Markets whose evidence is sufficient. Not the same as markets you can read a number
     for - use `issued_markets` for that."""
     by_market, _ = assess_all(feature_set)
-    return [name for name, m in by_market.items()
-            if m["state"] in (READY, READY_WITH_LIMITATIONS)]
+    return [name for name, m in by_market.items() if m["state"] in USABLE_STATES]
 
 
 def issued_markets(feature_set):
@@ -297,4 +378,4 @@ def issued_markets(feature_set):
     """
     by_market, _ = assess_all(feature_set)
     return [name for name, m in by_market.items()
-            if m["state"] in (READY, READY_WITH_LIMITATIONS) and m.get("issued")]
+            if m["state"] in USABLE_STATES and m.get("issued")]

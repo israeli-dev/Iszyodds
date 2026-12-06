@@ -40,6 +40,11 @@ jobs:
       - name: Market readiness and team fairness
         run: python tests/test_markets.py
 
+      # The four readiness states: READY / LIMITED / INSUFFICIENT_DATA / UNAVAILABLE, why the
+      # last two are not the same thing, and why readiness is not issuance. No network.
+      - name: Market state vocabulary
+        run: python tests/test_market_states.py
+
       # Credential resolution: env > secrets.toml > Streamlit, with no secret ever disclosed.
       - name: Configuration and credentials
         run: python tests/test_config.py

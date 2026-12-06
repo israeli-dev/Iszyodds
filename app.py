@@ -306,6 +306,73 @@ def _calibration_word(status):
     }.get(status, "Not measured")
 
 
+# The four readiness states, as a reader should see them. Keyed off the registry rather than
+# spelling the vocabulary out again here - a second copy is a second thing to keep in step.
+STATE_MARKS = {
+    market_registry.READY: "✅ ready",
+    market_registry.LIMITED: "🟡 limited (partial data)",
+    market_registry.INSUFFICIENT_DATA: "⏳ not enough data yet",
+    market_registry.UNAVAILABLE: "⛔ unavailable",
+}
+
+# What to do about the fixture as a whole, which is the question a refused match leaves open.
+# The distinction is the point of Stage 7: one of these has an expiry and the other does not.
+MATCH_STATE_ADVICE = {
+    market_registry.READY: "Every market whose evidence is sufficient also has a model behind it.",
+    market_registry.LIMITED: "These probabilities are computed on incomplete inputs. The detail "
+                     "column names what is missing.",
+    market_registry.INSUFFICIENT_DATA: "More matches will fix this. The detail column says how many "
+                               "for each market that is waiting on the calendar.",
+    market_registry.UNAVAILABLE: "This is not a shortage of history - the source does not publish the "
+                         "figures these markets need, so waiting will not change it.",
+}
+
+
+def render_coverage(prediction):
+    """The per-market evidence table: four states, and evidence kept apart from issuance.
+
+    Shown for a refused fixture as well as a published one. That is the whole point of the
+    four-state vocabulary: when the engine declines, "no prediction" is true and useless, and
+    the user needs to know WHICH of the two things went wrong - thin data, or data that does
+    not exist. Refusals are the common case, so they are the case this table must serve.
+    """
+    readiness = (prediction or {}).get("market_readiness") or {}
+    if not readiness:
+        return
+    st.markdown("##### Market coverage")
+    st.caption("Each market is judged on its own evidence. An unavailable market does "
+               "not suppress the others.")
+    rows_m = []
+    for name, m in readiness.items():
+        # Two different facts, shown as two columns. The evidence can be sufficient for a
+        # market the engine has no model for - in which case nothing is published, and
+        # saying only "ready" would promise a number the user then cannot find.
+        issued = m.get("issued")
+        if issued is None:
+            issued = name in getattr(market_registry, "ISSUED", ())
+        if issued:
+            shown = "published"
+        elif m.get("state") in market_registry.USABLE_STATES:
+            shown = "no model yet"
+        else:
+            shown = "—"
+        rows_m.append({
+            "Market": m.get("label", name),
+            "Evidence": STATE_MARKS.get(m.get("state"), m.get("state")),
+            "Probability": shown,
+            "Detail": m.get("reason", ""),
+        })
+    st.dataframe(rows_m, width="stretch", hide_index=True)
+    n_published = len((prediction or {}).get("markets_issued")
+                      if (prediction or {}).get("markets_issued") is not None
+                      else [m for m in (prediction or {}).get("markets_ready") or []])
+    if n_published < len(readiness):
+        st.caption(f"{n_published} market(s) publish a probability. The other "
+                   f"{len(readiness) - n_published} are assessed for evidence only - "
+                   f"the engine has no model for them yet, so no number is shown rather "
+                   f"than an invented one.")
+
+
 def render_prediction(result, fixture):
     """The model output block: probabilities, scorelines, data quality, and the caveats."""
     prediction = result.get("prediction")
@@ -313,6 +380,14 @@ def render_prediction(result, fixture):
         st.warning(f"No prediction for this match. **{(prediction or {}).get('reason') or result.get('reason')}**")
         st.caption("This is deliberate. A probability built from too little data would look "
                    "like information while being noise, so the engine declines instead.")
+        # The refusal is where the four states earn their keep: they say whether to come
+        # back later or to stop waiting. Printing only the reason sentence above was the
+        # reason the distinction never reached a user.
+        match_state = (prediction or {}).get("match_state")
+        if match_state:
+            st.markdown(f"**What this means:** `{match_state}` - "
+                        f"{MATCH_STATE_ADVICE.get(match_state, '')}")
+        render_coverage(prediction)
         return
 
     probs = prediction["probabilities"]
@@ -354,46 +429,7 @@ def render_prediction(result, fixture):
     dc[2].metric("Double chance X2", pct(probs.get("double_chance_x2")))
 
     # --- market coverage ---
-    readiness = prediction.get("market_readiness") or {}
-    if readiness:
-        st.markdown("##### Market coverage")
-        st.caption("Each market is judged on its own evidence. An unavailable market does "
-                   "not suppress the others.")
-        state_marks = {
-            "READY": "✅ ready",
-            "READY_WITH_LIMITATIONS": "🟡 ready, partial data",
-            "NOT_READY": "⛔ unavailable",
-            "ABSTAIN": "⏸️ abstained",
-        }
-        rows_m = []
-        for name, m in readiness.items():
-            # Two different facts, shown as two columns. The evidence can be sufficient for a
-            # market the engine has no model for - in which case nothing is published, and
-            # saying only "ready" would promise a number the user then cannot find.
-            issued = m.get("issued")
-            if issued is None:
-                issued = name in getattr(market_registry, "ISSUED", ())
-            if issued:
-                shown = "published"
-            elif m.get("state") in ("READY", "READY_WITH_LIMITATIONS"):
-                shown = "no model yet"
-            else:
-                shown = "—"
-            rows_m.append({
-                "Market": m.get("label", name),
-                "Evidence": state_marks.get(m.get("state"), m.get("state")),
-                "Probability": shown,
-                "Detail": m.get("reason", ""),
-            })
-        st.dataframe(rows_m, width="stretch", hide_index=True)
-        n_published = len(prediction.get("markets_issued")
-                          if prediction.get("markets_issued") is not None
-                          else [m for m in prediction.get("markets_ready") or []])
-        if n_published < len(readiness):
-            st.caption(f"{n_published} market(s) publish a probability. The other "
-                       f"{len(readiness) - n_published} are assessed for evidence only - "
-                       f"the engine has no model for them yet, so no number is shown rather "
-                       f"than an invented one.")
+    render_coverage(prediction)
 
     # --- the five things that must not be merged ---
     outlook_payload = prediction.get("outlook") or {}

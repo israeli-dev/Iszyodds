@@ -1177,3 +1177,183 @@ Files touched: `canonical.py` (schema + `STAT_COLUMNS`), `data_schema.py` (bound
 `provider_apifootball.py` (mapping), `features.py` (record + aggregate), `predictor.py` (blend).
 `models.py`, `markets.py`, `eligibility.py`, `calibration.py`, `backtest.py` and `app.py` are
 unchanged.
+
+---
+
+# Stage 7 result — four readiness states, and what separates them
+
+## The defect: a vocabulary nobody could act on
+
+The assignment asks for `READY / LIMITED / INSUFFICIENT_DATA / UNAVAILABLE`. The engine
+spoke a five-word dialect of its own:
+
+| Was | Written where | What it actually said |
+|---|---|---|
+| `READY` | markets.py | evidence complete |
+| `READY_WITH_LIMITATIONS` | markets.py | evidence present, some optional missing |
+| `ABSTAIN` | markets.py | too few matches |
+| `NOT_READY` | markets.py | required evidence missing — **for any reason** |
+| `PARTIALLY_READY` | markets.py | reported at MATCH level: "some of this fixture works" |
+
+Two problems, and only one of them is about names.
+
+**The names.** `READY_WITH_LIMITATIONS` is `LIMITED` spelled longer; `ABSTAIN` describes what
+the engine does rather than what the market is. Renaming those is clerical.
+
+**`NOT_READY` was two different facts wearing one word.** A market with two of the three
+matches it needs, and a market whose provider has never published a corner count, both
+reported `NOT_READY`. The first resolves itself in a fortnight. The second resolves itself
+never. A user reading "not ready" cannot tell which one they are looking at, so the honest
+advice — *wait* in one case, *stop waiting* in the other — was unavailable. That is the defect
+the four-state vocabulary exists to fix, and it is the reason this stage is not a rename.
+
+**`PARTIALLY_READY` was deleted rather than renamed.** It is not one of the four, and the
+temptation was to map it onto `LIMITED`. That would have been a mistake: `LIMITED` is a
+property of a MARKET (usable, but on incomplete inputs), while `PARTIALLY_READY` was a
+property of a FIXTURE (some markets work, some do not). Those are not the same axis. Worse,
+`PARTIALLY_READY` was true of almost every real fixture — a provider that publishes goals and
+nothing else makes every fixture partially ready — so the state distinguished nothing while
+looking informative. `assess_all()` now returns a `match_state` built from the same four
+states, and the per-market `issued`/`state` columns carry the detail that the old word was
+standing in for.
+
+## The mapping, and the condition behind each
+
+| Was | Now | Condition |
+|---|---|---|
+| `READY` | `READY` | every required input present and adequate, no optional missing |
+| `READY_WITH_LIMITATIONS` | `LIMITED` | usable, but some optional evidence is missing |
+| `NOT_READY` | `INSUFFICIENT_DATA` | a required input is missing but obtainable: thin sample, unusable baseline, or a paired feature held for one side only |
+| `NOT_READY` | `UNAVAILABLE` | every required non-baseline feature is *"not published for either team"* — no amount of waiting changes it |
+| `ABSTAIN` | `INSUFFICIENT_DATA` | `n < min_matches`; the assessment now also carries `needed = min_matches - n` |
+| `PARTIALLY_READY` | — | deleted; the fixture answer is `match_state`, the detail is per market |
+
+`assess_market()` gained two fields that make the distinction inspectable rather than
+inferred from prose: `structural` (is this absence permanent?) and `needed` (how many more
+matches would close the gap?). `side_missing` names the features that are one-sided, because
+"nobody publishes shots" and "we hold no shots for the away team" block the same market for
+different reasons.
+
+## The bug in the first version of my own rule
+
+The first cut of `match_state` was:
+
+```python
+elif any(m.get("structural") for m in by_market.values()):
+    match_state = UNAVAILABLE
+```
+
+*Any* structural market made the whole fixture `UNAVAILABLE`. A fixture with two matches of
+form and no shot statistics has one gap the calendar fixes and one it never will — and that
+rule called it hopeless. It was the same class of error as the one this stage set out to
+remove, pointing the other way: rather than telling the user to wait for something that will
+never arrive, it told them not to wait for something that will arrive next week.
+
+The rule is now `UNAVAILABLE` only when every blocked market is blocked permanently:
+
+```python
+permanent = [m for m in by_market.values() if m["state"] == UNAVAILABLE]
+temporary = [m for m in by_market.values() if m["state"] == INSUFFICIENT_DATA]
+match_state = UNAVAILABLE if permanent and not temporary else INSUFFICIENT_DATA
+```
+
+`tests/test_market_states.py` §9 fails on the old rule — mutation A, five failures.
+
+## Gate S7
+
+| Fixture | Per-market outcome | `match_state` |
+|---|---|---|
+| goals + shots both sides, no corners | issued 1X2/DC/OU/BTTS `READY`; corners `UNAVAILABLE` (structural) | **READY** |
+| goals only, both sides | issued markets `LIMITED` (shots optional) | **LIMITED** |
+| 2 matches each, goals only | 1X2 `INSUFFICIENT_DATA` (`needed=1`); corners `UNAVAILABLE` | **INSUFFICIENT_DATA** |
+| 6 matches each, no usable baseline | 1X2 `INSUFFICIENT_DATA` (`structural=False`) | **INSUFFICIENT_DATA** |
+| 6 matches, shots for home only | shots `INSUFFICIENT_DATA`, `side_missing=["shots"]` | **LIMITED** (1X2 still issued) |
+| no data at all | every market `UNAVAILABLE` | **UNAVAILABLE** |
+
+The third row is the one worth looking at: two markets are blocked for two different reasons,
+and the fixture is reported as the fixable one, because waiting does help with part of it.
+
+Readiness is still not issuance. With full corner data `corners` is `READY` and `issued` is
+`False` — no model computes it — and `test_market_states.py` §10 asserts that every issued
+market is a subset of the ready ones and that the ready count exceeds it (9 vs 4).
+
+## Test results — 18/18 suites green
+
+| Suite | Checks | Change |
+|---|---|---|
+| `test_market_states` | **58** | new |
+| `test_xg` | 47 | — |
+| `test_gemini_extract`, `test_providers` | 117 each | — |
+| `test_promotion` | 93 | — |
+| `test_evidence` | 86 | — |
+| `test_no_forecast_contamination` | 82 | — |
+| `test_calibration`, `test_data_schema` | 75 each | — |
+| `test_eligibility` | 70 | — |
+| `test_features`, `test_models` | 68, 67 | — |
+| `test_snapshots` | 59 | — |
+| `test_config` | 35 | — |
+| deploy, pipeline, markets, app | all PASS | — |
+
+Four mutations of the new code, each caught:
+
+| Mutation | Failures |
+|---|---|
+| A — `UNAVAILABLE` whenever anything is structural (the first-draft bug) | 5 |
+| B — one-sided absence treated as structural | 2 |
+| C — thin sample reported as `UNAVAILABLE` | 6 |
+| D — readiness merged back into issuance | 5 |
+| E — refusal path returns without the state or the table | 7 |
+| F — the `UNAVAILABLE` advice replaced by the `INSUFFICIENT_DATA` advice | 1 |
+
+Files touched: `markets.py` (states, `structural`/`needed`/`side_missing`, `match_state`),
+`predictor.py` (uses `USABLE_STATES` instead of spelling the pair out), `app.py` (states read
+from the registry, `render_coverage()` shared by both paths, the refusal path now explains
+itself), `tests/test_app.py` (refusal-path checks), `tests/test_markets.py`, `tests/test_eligibility.py`,
+`tests/test_calibration.py`, `tests/test_no_forecast_contamination.py` (fixture strings),
+`tests/test_deploy.py` (vocabulary guards), `tests/test_market_states.py` (new),
+`.github/workflows/deploy-checks.yml`. `models.py`, `eligibility.py`, `calibration.py`,
+`backtest.py` and `legacy/` are unchanged.
+
+## The hole the pre-merge check found
+
+Asking "is this ready?" and then checking the *render path* rather than the model output
+turned up something the suite could not see: `render_prediction()` returned immediately on a
+refused fixture —
+
+```python
+if not prediction or not prediction.get("available"):
+    st.warning(...)
+    return                      # <- the coverage table lives below this line
+```
+
+— so the per-market table, the only place the four states reached a user, was drawn **only
+for fixtures that produced a number**. Refusals are the common case. The whole point of
+`INSUFFICIENT_DATA` versus `UNAVAILABLE` is to tell a user what to do when there is no
+number, and the one screen where that matters never showed it. §9 of the new suite proves the
+states are computed correctly; nothing proved they were *visible*.
+
+The refusal path now renders the state, one sentence saying what to do about it, and the
+per-market table:
+
+> **What this means:** `INSUFFICIENT_DATA` — More matches will fix this. The detail column
+> says how many for each market that is waiting on the calendar.
+
+for a thin fixture, and
+
+> **What this means:** `UNAVAILABLE` — This is not a shortage of history — the source does
+> not publish the figures these markets need, so waiting will not change it.
+
+with no data at all. Both sentences now have a test that fails without them (mutations E and
+F below: 7 failures and 1 failure respectively). Mutation F is the interesting one — it
+replaces the `UNAVAILABLE` sentence with the `INSUFFICIENT_DATA` one, which is precisely the
+collapse this stage exists to prevent, and the suite catches it.
+
+`render_coverage()` was extracted from `render_prediction()` so the table has one
+implementation and can be called from both paths.
+
+## What this stage does not claim
+
+Renaming a state does not make a market predictable. `correct_score` and `team_goals` remain
+registered but unmodelled — the deferred work — and still report `issued: False` with a reason
+that says so. The four states make the engine's honesty legible; they add no accuracy, and
+nothing here was measured against outcomes.

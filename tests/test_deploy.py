@@ -320,6 +320,26 @@ def main() -> int:
         check(_no_xg["xg_per_game"] is None,
               "a team with no published xG reports None, never a zero")
 
+        # ---- the readiness vocabulary is exactly four words ----
+        import markets as _mk
+        check(_mk.STATES == ("READY", "LIMITED", "INSUFFICIENT_DATA", "UNAVAILABLE"),
+              "market readiness speaks the four states the assignment names")
+        check(_mk.USABLE_STATES == (_mk.READY, _mk.LIMITED),
+              "exactly two of the four are usable")
+        for _retired in ("PARTIALLY_READY", "NOT_READY", "ABSTAIN", "READY_WITH_LIMITATIONS"):
+            check(not hasattr(_mk, _retired),
+                  f"the retired state {_retired} is gone, not aliased")
+        # A leftover literal in the shipping code would resurrect the old vocabulary behind
+        # the constants' backs - the constants are the only place the names may be spelled.
+        _spellings = {}
+        for _name in _mk.STATES:
+            _spellings[_name] = 0
+        for _f in ("markets.py", "predictor.py", "app.py"):
+            _src = (ROOT / _f).read_text(encoding="utf-8")
+            for _gone in ("PARTIALLY_READY", "READY_WITH_LIMITATIONS", "NOT_READY", "ABSTAIN"):
+                check(f'"{_gone}"' not in _src,
+                      f"{_f} holds no bare {_gone} literal")
+
         # ---- recency and opponent adjustment ----
         import features as _features
         check(_features.OPPONENT_ADJUSTMENT_STRENGTH == 0.0,
