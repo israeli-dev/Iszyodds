@@ -85,6 +85,19 @@ STRENGTH_CLAMP = (0.35, 2.75)
 # n = 15, prior = 10  -> k = 0.60
 PRIOR_MATCHES = 10.0
 
+#: How far to move the expected-goal rates toward published xG. 0.0 = off, which is the
+#: default and the historical behaviour.
+#:
+#: Off is not timidity, it is the project's own rule: a model that has not demonstrated an
+#: improvement does not replace the champion, and no real match data has ever been through this
+#: engine. `set_xg_blend()` exists so the value can be measured by walk-forward backtest, which
+#: is the only thing that should ever change it.
+XG_BLEND = 0.0
+XG_BLEND_MAX = 0.75
+
+#: Same bar as `features.XG_MIN_SAMPLE`, referenced rather than repeated so the two cannot drift.
+XG_MIN_SAMPLE = 3
+
 # Markets computed from the same score matrix.
 MARKETS = ("home_win", "draw", "away_win",
            "over_1.5", "over_2.5", "over_3.5",
@@ -129,6 +142,27 @@ def league_expected_goals(features):
     if not baseline.get("available"):
         return None, None
     return baseline.get("home_goals_avg"), baseline.get("away_goals_avg")
+
+
+def set_xg_blend(value=0.0):
+    """Set how far to move the rates toward published xG. Returns the previous value.
+
+    Exists so the blend can be measured by walk-forward backtest rather than argued about.
+    Bounded, because a blend above `XG_BLEND_MAX` stops being a blend and becomes a
+    replacement of the goals model by a differently-measured one - a much larger claim than
+    "xG adds information", and not one any evidence here supports.
+    """
+    global XG_BLEND
+    if not (0.0 <= value <= XG_BLEND_MAX):
+        raise ValueError(f"xG blend must be between 0.0 and {XG_BLEND_MAX}")
+    previous = XG_BLEND
+    XG_BLEND = float(value)
+    return previous
+
+
+def xg_blend():
+    """The current blend, so a report can state what actually ran."""
+    return XG_BLEND
 
 
 def expected_goals(features):
@@ -191,6 +225,55 @@ def expected_goals(features):
                 notes.append("shot volume implies no change from the goals-based rates")
     else:
         notes.append("shot data incomplete - rates based on goals only")
+
+    # ---- expected goals (xG), when and only when the provider genuinely published enough ----
+    #
+    # xG is a better predictor of future goals than goals themselves, because it measures the
+    # chances created rather than the ones that happened to go in. The attraction is exactly
+    # why it needs care here:
+    #
+    #   * It must be PUBLISHED. Nothing in this file manufactures xG from shot counts: a
+    #     derived xG is indistinguishable from a measured one once it reaches the model, and
+    #     the entire reason to prefer xG is that it is a different measurement.
+    #   * It must rest on a SAMPLE. Two matches of xG is noise with a decimal point, so below
+    #     `features.XG_MIN_SAMPLE` observations the field is reported and not used.
+    #   * It must be OFF by default. There is no evidence in this repository that blending xG
+    #     improves a prediction - no real match data has ever been through this engine - and a
+    #     change that has not been measured does not get to replace the champion.
+    # A note is a statement of fact about what happened, not a description of intent - so the
+    # xG state is reported whether or not the blend is switched on. A model that silently
+    # ignores a published input is indistinguishable from one that never received it.
+    home_xg, away_xg = home.get("xg_per_game"), away.get("xg_per_game")
+    xg_usable = bool(home.get("has_xg") and away.get("has_xg")
+                     and home_xg is not None and away_xg is not None)
+
+    if XG_BLEND <= 0:
+        if xg_usable:
+            notes.append(f"published xG available ({home.get('n_xg')} and "
+                         f"{away.get('n_xg')} matches) but the blend is off - "
+                         f"rates based on goals")
+        elif home.get("n_xg") or away.get("n_xg"):
+            notes.append("xG published but below the sample bar "
+                         f"({XG_MIN_SAMPLE} matches) - rates based on goals")
+        else:
+            notes.append("no published xG - rates based on goals only")
+    elif xg_usable:
+        # Blend the RATE, not the strength ratio: xG and goals are on the same scale
+        # (goals per game), so this stays a statement about how many goals to expect.
+        blended_home = (1.0 - XG_BLEND) * lambda_home + XG_BLEND * home_xg * away_defence
+        blended_away = (1.0 - XG_BLEND) * lambda_away + XG_BLEND * away_xg * home_defence
+        if (round(blended_home, 9), round(blended_away, 9)) != (round(lambda_home, 9),
+                                                               round(lambda_away, 9)):
+            lambda_home, lambda_away = blended_home, blended_away
+            notes.append(f"blended {XG_BLEND:.0%} toward published xG "
+                         f"({home.get('n_xg')} and {away.get('n_xg')} matches)")
+        else:
+            notes.append("published xG implies no change from the goals-based rates")
+    elif home.get("n_xg") or away.get("n_xg"):
+        notes.append("xG published but below the sample bar "
+                     f"({XG_MIN_SAMPLE} matches) - rates based on goals")
+    else:
+        notes.append("no published xG - rates based on goals only")
 
     notes.append(f"estimates shrunk toward the league average "
                  f"(k = {home_n}/{home_n + PRIOR_MATCHES:.0f}, {away_n}/{away_n + PRIOR_MATCHES:.0f})")

@@ -1061,3 +1061,119 @@ is caught by the corresponding assertion.
 
 **No secret is hardcoded anywhere.** `test_config` scans every top-level module for
 credential-shaped literals (`AIzaSy`, `sk-live`, `gsk_`) and fails if one appears.
+
+---
+
+# Stage 6 result — expected goals, published only
+
+## The defect, before any new code
+
+The audit noted "missing: xG integration". The reality was worse than a missing feature: xG was
+being **silently discarded at four separate layers**, and every one of them looked like it was
+working.
+
+```
+API-Football returns  {"type": "expected_goals", "value": "1.87"}
+provider.STAT_KEYS    no entry            -> the field is dropped. No warning.
+match_stats table     no xg column        -> nothing to store it in.
+MatchStats            extra="forbid"      -> an unmapped xg key would reject the WHOLE block.
+features.py           never mentions xG   -> the model could not have seen it.
+```
+
+The third line is the dangerous one. `MatchStats` forbids unknown fields, so a provider row that
+included xG under a name the schema did not know would have caused statistics to be rejected —
+and the failure would have looked like "the provider returned nothing for this match", which
+sends a reader to the wrong place entirely.
+
+The data contract already accepted xG for team statistics (`STAT_BOUNDS["xg"]`), and the
+extraction allow-list already named it. Only the per-match path was closed, so xG could arrive
+from a web page and never from the API.
+
+## What it does now
+
+xG is stored, carried through the record, aggregated with a sample count, and optionally
+blended into the Poisson rate. Four rules, each with a test that fails if it is broken:
+
+**NULL is not zero.** A provider that publishes no xG yields `xg_per_game: None`,
+`n_xg: 0`, `has_xg: False`. A zero would be a claim that the team created nothing.
+
+**It is never derived.** Nothing computes xG from shot counts. A manufactured xG is
+indistinguishable from a measured one once it reaches the model, and the entire reason to
+prefer xG is that it measures chances rather than outcomes. Mutation A replaced the xG list
+with `shots * 0.12` and 5 checks failed.
+
+**A sample is required.** Below `XG_MIN_SAMPLE = 3` the value is reported and not used, and
+`n_xg` says why. Two matches of xG is noise with a decimal point.
+
+**The blend is off by default.** `XG_BLEND = 0.0`, bounded at 0.75. There is no evidence in
+this repository that blending xG improves a prediction, because no real match data has ever
+been through this engine. The project's own rule is that a model which has not demonstrated an
+improvement does not replace the champion, so `set_xg_blend()` exists to make the measurement
+possible rather than to be used on faith.
+
+## The property that mattered most
+
+Every existing store has no xG in it. So the only thing this stage could not be allowed to do
+is change a probability for those stores. A fixed league was scored before and after across
+four windows:
+
+```
+before: 2189 bytes | after: 2189 bytes
+IDENTICAL — every probability unchanged for a store with no xG
+```
+
+And the user is told what happened, rather than left guessing:
+
+```
+- shot data incomplete - rates based on goals only
+- no published xG - rates based on goals only
+- estimates shrunk toward the league average (k = 4/14, 5/15)
+```
+
+That middle line was initially missing. The first version only emitted an xG note when the
+blend was switched on, which meant a published xG that was being ignored looked exactly like no
+xG at all. A note is a statement of fact about what happened, so the state is now reported in
+all three cases: published and used, published and ignored, not published.
+
+## Migration
+
+An existing `iszyodds.db` gains the two columns on connect through the mechanism already in
+`canonical._migrate()`. Tested against a database built with the real pre-Stage-6 column list.
+
+## Gate S6
+
+* xG used only where published — ✅ nothing derives it; a mutation proves the test bites
+* NULL not zero — ✅ `None` / `n_xg=0` / `has_xg=False`
+* opponent-adjusted attack/defence with shrinkage — ✅ unchanged from Stage 5, still off
+* exponential recency validated by backtest — ✅ Stage 5: measured, **not** an improvement,
+  so not enabled
+* chronological Elo without leakage — ✅ unchanged (`models.build_elo_ratings`)
+* **blend demonstrated to improve predictions** — ✗ **not attempted.** No real data exists to
+  measure it, and inventing the measurement would be the same error as inventing the xG.
+
+## Test results — 17/17 suites green
+
+| Suite | Checks | Change |
+|---|---|---|
+| `test_xg` | **47** | new |
+| `test_config` | 35 | — |
+| `test_providers` | 117 | — |
+| `test_gemini_extract` | 117 | — |
+| `test_features` | 68 | — |
+| `test_data_schema` | 75 | — |
+| `test_no_forecast_contamination` | 82 | — |
+| `test_promotion` | 93 | — |
+| `test_snapshots` | 59 | — |
+| `test_calibration` | 75 | — |
+| `test_eligibility` | 70 | — |
+| `test_evidence` | 86 | — |
+| `test_models` | 67 | — |
+| deploy, pipeline, markets, app | all PASS | — |
+
+Four mutations confirm the new tests bite: manufacturing xG from shots (5 failures), treating
+missing as zero (5), enabling the blend by default (6), and removing the contract bound (7).
+
+Files touched: `canonical.py` (schema + `STAT_COLUMNS`), `data_schema.py` (bounds),
+`provider_apifootball.py` (mapping), `features.py` (record + aggregate), `predictor.py` (blend).
+`models.py`, `markets.py`, `eligibility.py`, `calibration.py`, `backtest.py` and `app.py` are
+unchanged.

@@ -49,6 +49,10 @@ jobs:
       - name: Gemini statistical extraction
         run: python tests/test_gemini_extract.py
 
+      # Expected goals: published-only, never manufactured, blend off by default.
+      - name: Expected goals
+        run: python tests/test_xg.py
+
       # Recency weighting and opponent adjustment, including the walk-forward comparison
       # that decides whether either is an improvement rather than a preference.
       - name: Feature weighting and opponent adjustment

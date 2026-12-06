@@ -125,6 +125,10 @@ CREATE TABLE IF NOT EXISTS match_stats (
     passes_total        REAL,
     passes_accurate     REAL,
     passes_pct          REAL,
+    -- Expected goals, when a provider genuinely publishes them. NULL means "not published";
+    -- it never means zero, and it is never derived from shot counts. See features.py.
+    xg                  REAL,
+    xga                 REAL,
     fetched_at          TEXT,
     PRIMARY KEY (provider, provider_fixture_id, side)
 );
@@ -211,6 +215,7 @@ STAT_COLUMNS = (
     "shots_total", "shots_on_target", "shots_off_target", "shots_inside_box",
     "shots_outside_box", "shots_blocked", "possession", "corners", "fouls", "offsides",
     "yellow_cards", "red_cards", "saves", "passes_total", "passes_accurate", "passes_pct",
+    "xg", "xga",
 )
 
 

@@ -325,6 +325,23 @@ class MatchStats(BaseModel):
     passes_total: Optional[float] = None
     passes_accurate: Optional[float] = None
     passes_pct: Optional[float] = None
+    #: Expected goals, ONLY when the provider genuinely publishes them. These are never
+    #: derived from shot counts here: a manufactured xG is a fabrication that looks like a
+    #: measurement, and the whole point of preferring xG is that it is a *different*
+    #: measurement from shots. NULL means not published.
+    xg: Optional[float] = None
+    xga: Optional[float] = None
+
+    @field_validator("xg", "xga")
+    @classmethod
+    def _xg_within_range(cls, value, info):
+        """A per-match xG of 60 is not a large xG, it is a percentage from another column."""
+        if value is None:
+            return None
+        if value < 0 or value > MAX_XG:
+            raise ValueError(
+                f"{info.field_name}={value} is not a plausible per-match xG (0-{MAX_XG:g})")
+        return value
 
     @field_validator("*")
     @classmethod
