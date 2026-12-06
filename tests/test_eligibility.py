@@ -257,16 +257,16 @@ no_shots = {"home": block(shots=None), "away": block(shots=None),
             "league_baseline": BASELINE}
 shots_verdict = markets.assess_market("shots", no_shots)
 check("the shots market is withheld when shots are missing",
-      shots_verdict["state"] in (markets.NOT_READY, markets.ABSTAIN),
+      shots_verdict["state"] in (markets.INSUFFICIENT_DATA, markets.UNAVAILABLE),
       shots_verdict["state"])
 check("the 1X2 market still proceeds without shots",
       markets.assess_market("1x2", no_shots)["state"]
-      in (markets.READY, markets.READY_WITH_LIMITATIONS))
+      in markets.USABLE_STATES)
 
 refused = markets.assess_market("shots", {"home": block(), "away": block(shots=None),
                                           "league_baseline": BASELINE})
 check("one side missing shots withholds the shots market",
-      refused["state"] in (markets.NOT_READY, markets.ABSTAIN), refused["state"])
+      refused["state"] in (markets.INSUFFICIENT_DATA, markets.UNAVAILABLE), refused["state"])
 check("the refusal explains which side is missing",
       "away team" in str(refused), refused["reason"])
 

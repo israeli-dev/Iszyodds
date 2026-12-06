@@ -359,11 +359,13 @@ def render_prediction(result, fixture):
         st.markdown("##### Market coverage")
         st.caption("Each market is judged on its own evidence. An unavailable market does "
                    "not suppress the others.")
+        # The four states the assignment names, read from the registry rather than spelled
+        # out again here - a second copy of a vocabulary is a second thing to keep in step.
         state_marks = {
-            "READY": "✅ ready",
-            "READY_WITH_LIMITATIONS": "🟡 ready, partial data",
-            "NOT_READY": "⛔ unavailable",
-            "ABSTAIN": "⏸️ abstained",
+            market_registry.READY: "✅ ready",
+            market_registry.LIMITED: "🟡 limited (partial data)",
+            market_registry.INSUFFICIENT_DATA: "⏳ not enough data yet",
+            market_registry.UNAVAILABLE: "⛔ unavailable",
         }
         rows_m = []
         for name, m in readiness.items():
@@ -375,7 +377,7 @@ def render_prediction(result, fixture):
                 issued = name in getattr(market_registry, "ISSUED", ())
             if issued:
                 shown = "published"
-            elif m.get("state") in ("READY", "READY_WITH_LIMITATIONS"):
+            elif m.get("state") in market_registry.USABLE_STATES:
                 shown = "no model yet"
             else:
                 shown = "—"
