@@ -328,7 +328,7 @@ MATCH_STATE_ADVICE = {
 }
 
 
-def render_coverage(prediction, caption=True):
+def render_coverage(prediction):
     """The per-market evidence table: four states, and evidence kept apart from issuance.
 
     Shown for a refused fixture as well as a published one. That is the whole point of the
@@ -366,7 +366,7 @@ def render_coverage(prediction, caption=True):
     n_published = len((prediction or {}).get("markets_issued")
                       if (prediction or {}).get("markets_issued") is not None
                       else [m for m in (prediction or {}).get("markets_ready") or []])
-    if caption and n_published < len(readiness):
+    if n_published < len(readiness):
         st.caption(f"{n_published} market(s) publish a probability. The other "
                    f"{len(readiness) - n_published} are assessed for evidence only - "
                    f"the engine has no model for them yet, so no number is shown rather "

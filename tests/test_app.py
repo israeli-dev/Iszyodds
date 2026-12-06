@@ -15,7 +15,6 @@ Run:  python tests/test_app.py
 from __future__ import annotations
 
 import sys
-import tempfile
 from pathlib import Path
 
 from streamlit.testing.v1 import AppTest
@@ -57,15 +56,12 @@ def frame_text(at) -> str:
     return " ".join(parts)
 
 
-def _render_refusal(at=None, result=None, date=None):
+def _render_refusal(result):
     """Drive the REAL render_prediction over a refused payload inside the app's runtime.
 
     Rendering only the refusal path keeps the check about the sentences, not about
     rebuilding a fixture. The function under test is the same one the app calls.
     """
-    import datetime as _dt
-    import app as _app
-
     script = str(ROOT / "tests" / "_refusal_page.py")
     Path(script).write_text(
         "import sys\n"
@@ -160,7 +156,7 @@ def main() -> int:
                   f"'{label}' gives a stated reason when there is no data")
 
     print("\n=== a real fixture renders end to end ===")
-    fixture_day = seed_store()
+    seed_store()
     at3 = run_app()
     at3.radio(key="mode").set_value("Fixture ID").run()
     at3.text_input(key="fid_input").set_value("8500")
@@ -256,7 +252,6 @@ def main() -> int:
     # or to stop waiting (UNAVAILABLE). Before this check the table carrying them was drawn
     # only for fixtures that HAD a prediction - so the vocabulary never reached a user at the
     # moment it mattered.
-    import pipeline
     import predictor
     import markets as _mk
 
@@ -275,10 +270,7 @@ def main() -> int:
     check(refused["match_state"] == _mk.INSUFFICIENT_DATA,
           f"and the refusal says the gap is temporal ({refused['match_state']})")
 
-    at5 = run_app()
-    import datetime as _dt
-    at5.date_input(key="day_date").set_value(_dt.date(2026, 12, 19)).run()
-    at5 = _render_refusal(at5, refused)
+    at5 = _render_refusal(refused)
     text5 = " ".join(str(m.value) for m in at5.markdown)
     text5 += " " + " ".join(str(w.value) for w in at5.warning)
     check("INSUFFICIENT_DATA" in text5,
@@ -299,7 +291,7 @@ def main() -> int:
                                  "league_baseline": {}}, window=5)
     check(hopeless["match_state"] == _mk.UNAVAILABLE,
           f"with nothing published the state is UNAVAILABLE ({hopeless['match_state']})")
-    at6 = _render_refusal(run_app(), hopeless, date=_dt.date(2026, 12, 19))
+    at6 = _render_refusal(hopeless)
     text6 = " ".join(str(m.value) for m in at6.markdown)
     text6 += " " + " ".join(str(w.value) for w in at6.warning)
     check("UNAVAILABLE" in text6, "the hopeless case names its state")
