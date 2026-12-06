@@ -40,6 +40,50 @@ def button(at, label):
     return [b for b in at.button if b.label == label]
 
 
+def frame_text(at) -> str:
+    """Every cell of every rendered dataframe, untruncated.
+
+    `str(df.value)` elides wide frames with "...", so a check against it can pass while the
+    column it is looking for is missing. Reading the cells directly avoids that.
+    """
+    parts = []
+    for df in at.dataframe:
+        val = df.value
+        try:
+            for col in list(val.columns):
+                parts.extend(str(v) for v in val[col].tolist())
+        except Exception:                      # not a frame we can iterate - fall back
+            parts.append(str(val))
+    return " ".join(parts)
+
+
+def _render_refusal(at=None, result=None, date=None):
+    """Drive the REAL render_prediction over a refused payload inside the app's runtime.
+
+    Rendering only the refusal path keeps the check about the sentences, not about
+    rebuilding a fixture. The function under test is the same one the app calls.
+    """
+    import datetime as _dt
+    import app as _app
+
+    script = str(ROOT / "tests" / "_refusal_page.py")
+    Path(script).write_text(
+        "import sys\n"
+        f"sys.path.insert(0, {str(ROOT)!r})\n"
+        "import app, json, os\n"
+        f"result = json.loads(os.environ['REFUSAL_RESULT'])\n"
+        # render_prediction takes the PIPELINE payload, which nests the predictor output.
+        "app.render_prediction({'prediction': result}, {'home_team': 'Home FC', 'away_team': 'Away FC'})\n",
+        encoding="utf-8")
+    import json
+    import os
+    os.environ["REFUSAL_RESULT"] = json.dumps(result, default=str)
+    try:
+        return AppTest.from_file(script, default_timeout=120).run()
+    finally:
+        Path(script).unlink(missing_ok=True)
+
+
 def seed_store():
     """Put a complete, predictable match into the store so the render path has real data.
 
@@ -205,6 +249,65 @@ def main() -> int:
             # No instruction or specification text in the UI.
             check("Phase" not in markdown_all and "directive" not in markdown_all.lower(),
                   "no spec text leaks into the interface")
+
+    print("\n=== a REFUSED fixture still explains which of the four states applies ===")
+    # The refusal is the common case, and "no prediction" is true but useless. Stage 7's four
+    # states exist so a refused fixture can say whether to come back later (INSUFFICIENT_DATA)
+    # or to stop waiting (UNAVAILABLE). Before this check the table carrying them was drawn
+    # only for fixtures that HAD a prediction - so the vocabulary never reached a user at the
+    # moment it mattered.
+    import pipeline
+    import predictor
+    import markets as _mk
+
+    def _blk(n=2):
+        return {"available": n > 0, "n": n,
+                "goals_for_per_game": 1.3 if n else None,
+                "goals_against_per_game": 1.1 if n else None,
+                "shots_per_game": None, "shots_on_target_per_game": None,
+                "corners_per_game": None}
+
+    thin = {"home": _blk(2), "away": _blk(2),
+            "league_baseline": {"available": True, "matches": 40, "home_goals_avg": 1.5,
+                                "away_goals_avg": 1.2, "total_goals_avg": 2.7}}
+    refused = predictor.predict(thin, window=5)
+    check(refused["available"] is False, "two matches of form is refused")
+    check(refused["match_state"] == _mk.INSUFFICIENT_DATA,
+          f"and the refusal says the gap is temporal ({refused['match_state']})")
+
+    at5 = run_app()
+    import datetime as _dt
+    at5.date_input(key="day_date").set_value(_dt.date(2026, 12, 19)).run()
+    at5 = _render_refusal(at5, refused)
+    text5 = " ".join(str(m.value) for m in at5.markdown)
+    text5 += " " + " ".join(str(w.value) for w in at5.warning)
+    check("INSUFFICIENT_DATA" in text5,
+          f"the refusing screen names the state ({text5[:200]})")
+    check("More matches will fix this" in text5,
+          "and says what the user should do about it")
+    # The per-market table lands in a dataframe, not in markdown - so it has to be read
+    # where it actually goes. A check on the markdown alone passed while the table was absent.
+    frames5 = frame_text(at5)
+    check("not enough data yet" in frames5,
+          f"the per-market table renders the same state ({frames5[:180]})")
+    check("unavailable" in frames5,
+          "and distinguishes it from the markets that are permanently absent")
+    check("will not change it" not in text5,
+          "it does NOT tell the user to stop waiting - more history does help here")
+
+    hopeless = predictor.predict({"home": _blk(0), "away": _blk(0),
+                                 "league_baseline": {}}, window=5)
+    check(hopeless["match_state"] == _mk.UNAVAILABLE,
+          f"with nothing published the state is UNAVAILABLE ({hopeless['match_state']})")
+    at6 = _render_refusal(run_app(), hopeless, date=_dt.date(2026, 12, 19))
+    text6 = " ".join(str(m.value) for m in at6.markdown)
+    text6 += " " + " ".join(str(w.value) for w in at6.warning)
+    check("UNAVAILABLE" in text6, "the hopeless case names its state")
+    check("waiting will not change it" in text6,
+          "and says so plainly, which is the sentence the old vocabulary could not produce")
+    frames6 = frame_text(at6)
+    check("unavailable" in frames6,
+          "and every market is shown as unavailable rather than as pending")
 
     print("\n=== the day card works from stored data when the provider is down ===")
     at4 = run_app()

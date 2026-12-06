@@ -1302,14 +1302,54 @@ Four mutations of the new code, each caught:
 | B — one-sided absence treated as structural | 2 |
 | C — thin sample reported as `UNAVAILABLE` | 6 |
 | D — readiness merged back into issuance | 5 |
+| E — refusal path returns without the state or the table | 7 |
+| F — the `UNAVAILABLE` advice replaced by the `INSUFFICIENT_DATA` advice | 1 |
 
 Files touched: `markets.py` (states, `structural`/`needed`/`side_missing`, `match_state`),
-`predictor.py` (uses `USABLE_STATES` instead of spelling the pair out), `app.py` (`state_marks`
-built from the registry constants), `tests/test_markets.py`, `tests/test_eligibility.py`,
+`predictor.py` (uses `USABLE_STATES` instead of spelling the pair out), `app.py` (states read
+from the registry, `render_coverage()` shared by both paths, the refusal path now explains
+itself), `tests/test_app.py` (refusal-path checks), `tests/test_markets.py`, `tests/test_eligibility.py`,
 `tests/test_calibration.py`, `tests/test_no_forecast_contamination.py` (fixture strings),
 `tests/test_deploy.py` (vocabulary guards), `tests/test_market_states.py` (new),
 `.github/workflows/deploy-checks.yml`. `models.py`, `eligibility.py`, `calibration.py`,
 `backtest.py` and `legacy/` are unchanged.
+
+## The hole the pre-merge check found
+
+Asking "is this ready?" and then checking the *render path* rather than the model output
+turned up something the suite could not see: `render_prediction()` returned immediately on a
+refused fixture —
+
+```python
+if not prediction or not prediction.get("available"):
+    st.warning(...)
+    return                      # <- the coverage table lives below this line
+```
+
+— so the per-market table, the only place the four states reached a user, was drawn **only
+for fixtures that produced a number**. Refusals are the common case. The whole point of
+`INSUFFICIENT_DATA` versus `UNAVAILABLE` is to tell a user what to do when there is no
+number, and the one screen where that matters never showed it. §9 of the new suite proves the
+states are computed correctly; nothing proved they were *visible*.
+
+The refusal path now renders the state, one sentence saying what to do about it, and the
+per-market table:
+
+> **What this means:** `INSUFFICIENT_DATA` — More matches will fix this. The detail column
+> says how many for each market that is waiting on the calendar.
+
+for a thin fixture, and
+
+> **What this means:** `UNAVAILABLE` — This is not a shortage of history — the source does
+> not publish the figures these markets need, so waiting will not change it.
+
+with no data at all. Both sentences now have a test that fails without them (mutations E and
+F below: 7 failures and 1 failure respectively). Mutation F is the interesting one — it
+replaces the `UNAVAILABLE` sentence with the `INSUFFICIENT_DATA` one, which is precisely the
+collapse this stage exists to prevent, and the suite catches it.
+
+`render_coverage()` was extracted from `render_prediction()` so the table has one
+implementation and can be called from both paths.
 
 ## What this stage does not claim
 
