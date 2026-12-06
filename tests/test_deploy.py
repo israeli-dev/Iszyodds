@@ -303,6 +303,23 @@ def main() -> int:
         check(_no_key_outcome.ok is False,
               "extraction without a key fails closed instead of raising")
 
+        # ---- expected goals: off by default, and never manufactured ----
+        import predictor as _pred
+        import features as _feat
+        check(_pred.xg_blend() == 0.0,
+              "the xG blend is off by default - it has never been measured on real data")
+        check(_feat.XG_MIN_SAMPLE == 3,
+              "a published xG needs a sample before it can become a rate")
+        _no_xg = _feat.aggregate([{
+            "fixture_id": "1", "kickoff_utc": "2026-01-01T15:00:00+00:00", "venue": "home",
+            "goals_for": 2, "goals_against": 1, "points": 3, "win": True, "draw": False,
+            "loss": False, "clean_sheet": False, "failed_to_score": False,
+            "shots": 12, "shots_on_target": 5, "possession": 55, "corners": 6,
+            "shots_conceded": 8, "shots_on_target_conceded": 3, "possession_conceded": 45,
+            "cards": 1, "opponent_id": 2, "team_id": 1, "xg": None, "xga": None}])
+        check(_no_xg["xg_per_game"] is None,
+              "a team with no published xG reports None, never a zero")
+
         # ---- recency and opponent adjustment ----
         import features as _features
         check(_features.OPPONENT_ADJUSTMENT_STRENGTH == 0.0,

@@ -475,6 +475,15 @@ STAT_KEYS = {
     "Total passes": "passes_total",
     "Passes accurate": "passes_accurate",
     "Passes %": "passes_pct",
+    # Expected goals. Only mapped when the provider actually returns the field - it is not in
+    # every competition or every plan, and an absent type simply produces no key, which is the
+    # correct "not published". Several spellings because the same API uses different casing
+    # across endpoints; matching is case-sensitive and exact, so all known forms are listed.
+    "expected_goals": "xg",
+    "Expected Goals": "xg",
+    "Expected goals": "xg",
+    "expected_goals_against": "xga",
+    "Expected Goals Against": "xga",
 }
 
 

@@ -49,6 +49,15 @@ import data_schema
 SUPPORTED_WINDOWS = (5, 6, 10, 15)
 DEFAULT_WINDOW = 5
 
+#: How many matches must carry a published xG before it is treated as a usable input.
+#:
+#: xG is only a better signal than goals when there are enough of them to average, and
+#: providers publish it inconsistently - a competition may have it for the last four games and
+#: not the twelve before. Three is the same bar the market registry uses for a team's own
+#: record, so one freak xG never becomes a "rate". Below this the field is present but unused,
+#: which is visible in `n_xg` rather than silently rounded into an average.
+XG_MIN_SAMPLE = 3
+
 # Recency weighting.
 #
 # The historical default: linear decay from 1.0 down to RECENCY_MIN_WEIGHT across the window.
@@ -222,6 +231,12 @@ def match_record(fixture, team_id, stats_by_side=None):
         possession=stats.get("possession"),
         corners=stats.get("corners"),
         cards=_sum_optional(stats.get("yellow_cards"), stats.get("red_cards")),
+        # Expected goals travel through ONLY when the provider published them. `stats.get`
+        # returns None for an absent or NULL column, and nothing here derives xG from shots:
+        # a manufactured xG is indistinguishable from a measured one once it reaches the
+        # model, and the reason to prefer xG is that it is a different measurement.
+        xg=stats.get("xg"),
+        xga=stats.get("xga"),
         # ---- what the OPPONENT produced against them (defensive view) ----
         shots_conceded=opp_stats.get("shots_total"),
         shots_on_target_conceded=opp_stats.get("shots_on_target"),
@@ -270,6 +285,8 @@ def aggregate(records, label=""):
     sot_conceded = [r["shots_on_target_conceded"] for r in records]
     possession = [r["possession"] for r in records]
     corners = [r["corners"] for r in records]
+    xg = [r.get("xg") for r in records]
+    xga = [r.get("xga") for r in records]
 
     # A metric's own sample count - not the window size. Without this, "shots per game"
     # computed from 2 of 5 matches would be presented as if it covered the whole window.
@@ -310,6 +327,13 @@ def aggregate(records, label=""):
         # ---- defensive detail (what opponents did) ----
         "shots_conceded_per_game": _rounded(_weighted_mean(shots_conceded, w)),
         "shots_on_target_conceded_per_game": _rounded(_weighted_mean(sot_conceded, w)),
+
+        # ---- expected goals (published only; None when the provider never supplies them) ----
+        "xg_per_game": _rounded(_weighted_mean(xg, w)),
+        "xga_per_game": _rounded(_weighted_mean(xga, w)),
+        "n_xg": count(xg),
+        "n_xga": count(xga),
+        "has_xg": count(xg) >= XG_MIN_SAMPLE,
 
         # ---- sample sizes per metric group ----
         "n_shots": count(shots),
