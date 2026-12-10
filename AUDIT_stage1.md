@@ -1,3 +1,29 @@
+# Stage numbering — read this first
+
+Two sequences are in this file, and they used to collide. They no longer do.
+
+| Label | What it is | Where it is defined |
+|---|---|---|
+| **Stage 1–5** | The plan's own stages, as written | `PLAN_v6.1.md` Part 4 (S1–S9) |
+| **Stage E, F, G** | Work done *after* the plan completed, which extends one of its stages without being one of them | this file |
+| **Gate S1–S5** | The plan's acceptance gates | `PLAN_v6.1.md` Part 5 |
+| **Gate E, F, G** | The gates for the post-plan stages | this file |
+
+The post-plan stages are lettered rather than numbered on purpose. They are not S6, S7 and
+S8 of the plan — those three shipped long ago — and calling them that made "which stage are
+we on?" unanswerable from the repository. A letter cannot be mistaken for the next number.
+
+| Post-plan stage | Extends | Subject |
+|---|---|---|
+| **E** | S6 (Phase 10) | expected goals: stored, published-only, blend off by default |
+| **F** | S4 (Phase 11) | the four readiness states, and what separates them |
+| **G** | S8 (Phase 13) | league-season ingestion, so the backtest can score real football |
+
+All nine plan stages (S1–S9) are complete. **The plan is finished**; E, F and G are
+extensions, not outstanding stages.
+
+---
+
 # Stage 1 — Repository Audit and Baseline
 
 **Repository:** `israeli-dev/Iszyodds`
@@ -203,12 +229,12 @@ the gate. That is the useful guarantee: contamination cannot happen *silently*.
 | File | Lines | Current responsibility | Required changes | Reason |
 |---|---|---|---|---|
 | `features.py` | 398 | Windowed aggregation, form, baseline, Elo | `S` Stage 5: exponential recency, opponent adjustment | **Correction to an earlier draft of this audit:** recency weighting *does* exist — `_weights()` applies linear weights from 1.0 down to `RECENCY_MIN_WEIGHT = 0.4` (line 156). What is missing is (a) *exponential* decay with a validated decay parameter (Priority B asks for evaluation by backtest; the current 0.4 floor is a constant nobody tuned), and (b) **any** opponent-strength adjustment (Priority D) — `grep` finds no such code. |
-| `predictor.py` | 495 | Poisson maths, markets, completeness, refusal gate | `S` Stage 6 | `_strength()` already shrinks small samples correctly. Missing: xG integration. |
-| `models.py` | 520 | Poisson, Dixon-Coles, Elo, baseline, ensemble | `K` Stage 6 | Four families exist and are compared; ensemble is gated. |
-| `markets.py` | 300 | Readiness assessment, `ISSUED` set | `S` Stage 7: independent eligibility (4 states vs current 4, naming differs) | Current 4 states are `READY / READY_WITH_LIMITATIONS / NOT_READY / ABSTAIN`; the assignment asks for `READY / LIMITED / INSUFFICIENT_DATA / UNAVAILABLE`. A rename with documentation, not a redesign. |
+| `predictor.py` | 495 | Poisson maths, markets, completeness, refusal gate | `S` Stage E | `_strength()` already shrinks small samples correctly. Missing: xG integration. |
+| `models.py` | 520 | Poisson, Dixon-Coles, Elo, baseline, ensemble | `K` Stage E | Four families exist and are compared; ensemble is gated. |
+| `markets.py` | 300 | Readiness assessment, `ISSUED` set | `S` Stage F: independent eligibility (4 states vs current 4, naming differs) | Current 4 states are `READY / READY_WITH_LIMITATIONS / NOT_READY / ABSTAIN`; the assignment asks for `READY / LIMITED / INSUFFICIENT_DATA / UNAVAILABLE`. A rename with documentation, not a redesign. |
 | `eligibility.py` | 261 | paired/sample fairness rules | `K` | Correct and well tested (70 checks). |
-| `calibration.py` | 457 | Reliability, Brier, log loss, temperature gate | `K` Stage 8 | Correction is correctly *not* applied (measured worse). |
-| `backtest.py` | 651 | Walk-forward scoring, per-market, per-outcome | `S` Stage 10 only: add the comparisons the assignment lists | Already does chronological, anti-leakage, per-market. |
+| `calibration.py` | 457 | Reliability, Brier, log loss, temperature gate | `K` Stage G | Correction is correctly *not* applied (measured worse). |
+| `backtest.py` | 651 | Walk-forward scoring, per-market, per-outcome | `S` Stage G: the comparisons the assignment lists | Already does chronological, anti-leakage, per-market. Stage G added real-data ingestion, a working `limit`, and truncation reporting. The plan's `S10` was never defined and is not an outstanding stage. |
 | `promotion.py` | 272 | Champion/challenger with rollback | `K` | Directly serves "replace champion only on demonstrated improvement". |
 | `snapshots.py` | 311 | Immutable prediction records | `M` fingerprint ignores forecasts | B3. |
 | `evidence.py` | 417 | Provenance and reconciliation | `K` | Serves Phase 5 requirements as-is. |
@@ -313,7 +339,7 @@ functions that are each obvious at their call site.
 | `test_models` | 67 PASS |
 | `test_app` | PASS |
 
-**Not started, by instruction:** Stages 2–10. No prediction logic was modified; the Poisson
+**Not started, by instruction:** Stages 2–10 *(as the instruction of the time numbered them; the plan actually defines S1–S9, and all nine have since shipped — see the numbering table at the top of this file)*. No prediction logic was modified; the Poisson
 model, feature engineering and market maths are exactly as they were at `ec525b5`.
 
 **Known limitations carried into Stage 2**
@@ -1064,7 +1090,7 @@ credential-shaped literals (`AIzaSy`, `sk-live`, `gsk_`) and fails if one appear
 
 ---
 
-# Stage 6 result — expected goals, published only
+# Stage E result — expected goals, published only
 
 ## The defect, before any new code
 
@@ -1140,7 +1166,7 @@ all three cases: published and used, published and ignored, not published.
 An existing `iszyodds.db` gains the two columns on connect through the mechanism already in
 `canonical._migrate()`. Tested against a database built with the real pre-Stage-6 column list.
 
-## Gate S6
+## Gate E
 
 * xG used only where published — ✅ nothing derives it; a mutation proves the test bites
 * NULL not zero — ✅ `None` / `n_xg=0` / `has_xg=False`
@@ -1180,7 +1206,7 @@ unchanged.
 
 ---
 
-# Stage 7 result — four readiness states, and what separates them
+# Stage F result — four readiness states, and what separates them
 
 ## The defect: a vocabulary nobody could act on
 
@@ -1259,7 +1285,7 @@ match_state = UNAVAILABLE if permanent and not temporary else INSUFFICIENT_DATA
 
 `tests/test_market_states.py` §9 fails on the old rule — mutation A, five failures.
 
-## Gate S7
+## Gate F
 
 | Fixture | Per-market outcome | `match_state` |
 |---|---|---|
@@ -1360,7 +1386,7 @@ nothing here was measured against outcomes.
 
 ---
 
-# Stage 8 result — a league season the backtest can actually score
+# Stage G result — a league season the backtest can actually score
 
 ## Why this stage exists
 
