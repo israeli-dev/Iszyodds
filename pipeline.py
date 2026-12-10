@@ -170,6 +170,22 @@ def sync_league_baseline(league_id, season, before=None, db_path=None):
     }
 
 
+def sync_league_history(league_id, season=None, before=None, db_path=None, budget=None):
+    """Stock a league-season into the store so a backtest has something real to score.
+
+    Wraps acquisition.build_league_history() so the UI and a script call the same thing.
+    Returns the acquisition report unchanged apart from `ok`, which is False when the store
+    ended up with nothing to score.
+    """
+    report = acquisition.build_league_history(
+        league_id, season, before=before, db_path=db_path, budget=budget)
+    if not report.get("scoreable_stored"):
+        report["ok"] = False
+        report["reason"] = report.get("reason") or (
+            "no finished matches with results were stored for this league and season")
+    return report
+
+
 def refresh_fixture(fixture_id, db_path=None):
     """Re-read one fixture from the provider so kickoff/status cannot be stale."""
     fresh, reason = provider.fixtures_by_id(fixture_id)

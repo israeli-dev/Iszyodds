@@ -1357,3 +1357,105 @@ Renaming a state does not make a market predictable. `correct_score` and `team_g
 registered but unmodelled — the deferred work — and still report `issued: False` with a reason
 that says so. The four states make the engine's honesty legible; they add no accuracy, and
 nothing here was measured against outcomes.
+
+---
+
+# Stage 8 result — a league season the backtest can actually score
+
+## Why this stage exists
+
+Every number this project has reported came from `tests/fake_provider.py`. Not because the
+engine was unmeasured, but because `backtest.run()` is a **pure read of the store** — it never
+calls the provider — and nothing could put a real season into that store. The only route in
+was `pipeline.sync_day()` per calendar date: 380 Premier League matches spread over ~250
+dates, hundreds of requests against a 100/day plan.
+
+So the four mechanisms still switched off — recency, opponent adjustment, the xG blend, and
+Gemini's live behaviour — were unmeasurable for a structural reason, not a mathematical one.
+
+`provider.league_fixtures()` already answered a whole competition in one logical read, with
+paging bounded at 5 calls. It was wired to the league *baseline* only. At 100 rows per page a
+complete Premier League season is 5 pages, so the primitive was already sufficient; nobody had
+connected it to the thing that needed it.
+
+## What was built
+
+`acquisition.build_league_history()` — one league-season into the store:
+
+| Step | Requests |
+|---|---|
+| League fixtures, finished only | 1–5 |
+| Statistics, 20 matches per batch (~300 finished) | ~15 |
+| **Total for a whole season** | **16–21** |
+
+Wrapped by `pipeline.sync_league_history()` and surfaced as a **"Load a league season first"**
+expander in the Backtest tab. Verified against the shared fake: 300 matches stored, 600
+statistics rows, 1.79 s, 16 requests.
+
+The report states what it did not get: `complete` is False when the paging bound was hit,
+`notes` carries the reason, and a re-run costs one request because everything already held is
+skipped.
+
+## Three defects found by building it
+
+**1. Passing volume was rejected by the data contract — and it took everything with it.**
+
+`MAX_COUNT = 100` was applied to every per-match count, including `passes_total`. A Premier
+League side completes 400–600 passes. One bad field fails the whole `MatchStats` block, so
+`store_statistics()` returned 0 for **every match in the league**. The statistics table stayed
+empty, shots/corners/possession features were all `None`, and the engine refused matches it
+had the data for.
+
+This was invisible in production for a specific reason: the app fetches history one fixture at
+a time, so a single empty statistics block looks like a provider that did not publish that
+match. It only became visible when ingesting 300 matches at once and asking the store what it
+held.
+
+Fixed with a separate `MAX_PASSES = 2000`: realistic volume accepted, a season total (20,000)
+still refused, and `MAX_COUNT` still applies to shots and corners.
+
+**2. A failed store was reported as a success.**
+
+`ensure_statistics()` called `canonical.store_statistics(...)` and incremented `stored` without
+looking at the return value. With the passes bug active it reported `stored: 300` while the
+table held zero rows. It now counts `refused` separately, marks the attempt `"refused"` rather
+than `"empty"` — so a later run retries it, since the provider *did* publish those figures —
+and sets `ok: False`.
+
+**3. `backtest.run(limit=...)` was accepted, offered in the UI as "Max matches", and ignored.**
+
+A user asking for 50 matches got the whole store. Now truncation is applied after the
+chronological sort, so `limit=N` means the same experiment every run, and both the report and
+`format_report()` say when a run was truncated — including on the branch where the run
+produced nothing scoreable, which is where it matters most.
+
+## What this does and does not settle
+
+It makes a real measurement *possible*. It does not perform one: that needs a provider key and
+outbound network, neither of which this sandbox has. A Premier League, 2025/26, one window, one
+cutoff, eight configurations — that is the run that finally answers whether recency, opponent
+adjustment and the xG blend help on real football rather than on a generator.
+
+## Test results — 19/19 suites green
+
+`test_ingest` adds 34 checks over seven sections: cost, and that it is ~24 requests rather than
+380; the backtest scoring real stored matches; `limit` actually limiting; a re-run costing
+nothing; a partial read never reported as complete; the budget honoured; and the passes bound
+with statistics proven present in the table rather than merely counted.
+
+Four mutations, all caught:
+
+| Mutation | Failures |
+|---|---|
+| A — apply `MAX_COUNT` to passing volume again | 7 |
+| B — ignore `store_statistics()`'s return value | 4 |
+| C — ignore `limit` again | 1 |
+| D — report a truncated read as complete | 2 |
+
+`test_deploy.py` gained guards that a realistic passing volume passes the contract, that a
+season total does not, and that `backtest.run` still truncates.
+
+Files touched: `acquisition.py` (ingestion + refusal accounting), `pipeline.py` (wrapper),
+`backtest.py` (`limit`, truncation reporting), `data_schema.py` (`MAX_PASSES`),
+`provider_apifootball.py` (partial-read note), `app.py` (the button), `tests/test_ingest.py`
+(new), `tests/test_deploy.py`, `.github/workflows/deploy-checks.yml`.

@@ -81,6 +81,15 @@ def run(league_id=None, season=None, window=5, limit=300, warmup=5, db_path=None
         sql += " ORDER BY kickoff_utc ASC"
         rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
 
+    # `limit` used to be accepted, offered in the UI as "Max matches", and then ignored: a
+    # run asked for 50 and scored the whole store. Truncation is applied AFTER the
+    # chronological sort, so `limit=N` always means "the first N matches", never a random
+    # sample - a backtest that silently evaluated a different set each run would make two
+    # reports incomparable while looking like the same experiment.
+    matches_available = len(rows)
+    if limit is not None and limit > 0 and len(rows) > limit:
+        rows = rows[:int(limit)]
+
     predictions = []
     skipped = {"no_features": 0, "insufficient": 0}
     # Per-model scoreboard. Every model is scored on the SAME matches it was able to speak
@@ -162,6 +171,8 @@ def run(league_id=None, season=None, window=5, limit=300, warmup=5, db_path=None
         "model_version": predictor.MODEL_VERSION,
         "window": window,
         "matches_considered": len(rows),
+        "matches_available": matches_available,
+        "limit_applied": bool(limit and matches_available > int(limit)),
         "predictions": len(predictions),
         "skipped": skipped,
         "generated_at": datetime.now().isoformat(timespec="seconds"),
@@ -552,10 +563,19 @@ def format_report(report):
     lines = [f"Backtest - {report.get('model_version')} (window {report.get('window')})"]
     if not report.get("available"):
         lines.append(f"  no report: {report.get('reason')}")
+        # A truncated run is still a truncated run, even when it produced nothing scoreable.
+        # The two facts are independent, and printing only the refusal would hide the one
+        # that explains why so few matches were considered.
+        if report.get("limit_applied"):
+            lines.append(f"  (of {report['matches_available']} available - max matches was "
+                         f"set to {report['matches_considered']})")
         return "\n".join(lines)
 
     lines += [
-        f"  matches considered : {report['matches_considered']}",
+        f"  matches considered : {report['matches_considered']}"
+        + (f"  (of {report['matches_available']} available - max matches was set to "
+           f"{report['matches_considered']})"
+           if report.get("limit_applied") else ""),
         f"  predictions scored : {report['predictions']}",
         f"  skipped            : {report['skipped']}",
         f"  accuracy           : {report['accuracy'] * 100:.1f}%",

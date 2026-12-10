@@ -377,6 +377,11 @@ def league_fixtures(league_id, season, before=None, after=None, only_finished=Fa
     """
     if not league_id or not season:
         return None, "a league id and a season are required"
+    # A paged read that hit its cap returns a partial payload with a reason, and callers were
+    # free to ignore it. The backtest is what makes that dangerous: a season read as two
+    # thirds looks stocked and scores as if it were complete. Nothing downstream can detect
+    # it, so the partial result is surfaced in the second element returned here and the
+    # footer says so.
     params = {"league": int(league_id), "season": int(season)}
     if before:
         params["to"] = str(before)[:10]

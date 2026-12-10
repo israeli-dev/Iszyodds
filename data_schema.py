@@ -107,6 +107,18 @@ def classify(value, *, supported=True, retrieval_failed=False):
 #: enough to catch a value that is really a percentage or a whole-season total.
 MAX_COUNT = 100
 
+#: Passing counts do not share the bound above, and applying it to them was a real defect.
+#: A Premier League side completes roughly 400-600 passes in a match; a block carrying 420
+#: is correct data, not a corrupted percentage. Under the single `MAX_COUNT` bound every
+#: such block failed validation, and because one bad field fails the WHOLE block, matches
+#: were stored with no statistics at all - silently, since `store_statistics()` returns 0
+#: rather than raising. The shots and corners features then had nothing to read and the
+#: engine refused matches it had data for.
+#:
+#: The upper bound is still tight enough to catch a season total (a side does not make
+#: 20,000 passes in ninety minutes) or a percentage mislabelled as a count.
+MAX_PASSES = 2000
+
 #: Expected goals are a per-match quantity, usually below 4 for one side. A published xG of
 #: 60 is not a large xG, it is a percentage from a different column - so it is rejected
 #: rather than quietly feeding the model a number 15 times too big.
@@ -163,6 +175,8 @@ STAT_BOUNDS = {
     "expected_goals": (0.0, MAX_XG),
     "expected_goals_against": (0.0, MAX_XG),
     "saves": (0.0, 25.0),
+    "passes_total": (0.0, MAX_PASSES),
+    "passes_accurate": (0.0, MAX_PASSES),
 }
 
 #: Suffixes that turn a total into a rate. Stripped before looking up STAT_BOUNDS.
@@ -332,6 +346,22 @@ class MatchStats(BaseModel):
     xg: Optional[float] = None
     xga: Optional[float] = None
 
+    @field_validator("passes_total", "passes_accurate")
+    @classmethod
+    def _passing_count(cls, value, info):
+        """Passing volume, judged against `MAX_PASSES` rather than the generic count bound.
+
+        See the note on MAX_PASSES: 420 completed passes is a normal match, and rejecting
+        it took the whole statistics block down with it.
+        """
+        if value is None:
+            return None
+        if value < 0 or value > MAX_PASSES:
+            raise ValueError(
+                f"{info.field_name}={value} is not a plausible per-match pass count "
+                f"(0-{MAX_PASSES})")
+        return value
+
     @field_validator("xg", "xga")
     @classmethod
     def _xg_within_range(cls, value, info):
@@ -363,6 +393,11 @@ class MatchStats(BaseModel):
                     f"possession={value} looks like the 0-1 convention. It is inside the "
                     f"0-100 range, which is why a range check alone does not catch it, and "
                     f"a whole-match share below {MIN_MATCH_POSSESSION}% does not occur.")
+        elif name in ("passes_total", "passes_accurate"):
+            # Handled by the dedicated validator above; named here so this branch cannot
+            # silently start applying MAX_COUNT to passing volume again.
+            if value > MAX_PASSES:
+                raise ValueError(f"{name}={value} is not a plausible per-match pass count")
         elif value > MAX_COUNT:
             raise ValueError(f"{name}={value} exceeds any plausible per-match count")
         return value

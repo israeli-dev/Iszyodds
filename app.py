@@ -942,6 +942,63 @@ with tab_backtest:
                "before its own kickoff, then scored against the real result. A number is "
                "printed here only when this script produced it.")
 
+    # ---- stocking the store ----
+    # A backtest scores what is in the store and never calls the provider, so on a fresh
+    # install there is nothing to score. Asking the user to feed it a day at a time was the
+    # only route, and a season that way costs hundreds of requests against a 100/day plan.
+    # One league-season is about 24, so the button exists.
+    with st.expander("Load a league season first", expanded=False):
+        st.caption("A backtest scores matches already in the store; it never calls the "
+                   "provider itself. Loading a league-season is the cheapest way to give "
+                   "it something real to score - about 24 requests for the Premier League.")
+        lc1, lc2, lc3 = st.columns(3)
+        with lc1:
+            ingest_league = st.text_input("League ID", value="39", key="ingest_league",
+                                          help="39 is the Premier League, 140 La Liga")
+        with lc2:
+            ingest_season = st.text_input("Season", value="2025", key="ingest_season",
+                                          help="The season's starting year: 2025 is 2025/26")
+        with lc3:
+            ingest_budget = st.number_input("Request budget", min_value=5, max_value=200,
+                                            value=40, step=5, key="ingest_budget")
+        if st.button("Load season", key="run_ingest"):
+            try:
+                _lg, _se = int(ingest_league), int(ingest_season)
+            except ValueError:
+                st.error("League ID and season must be numbers.")
+            else:
+                with st.spinner("Fetching the league, then its statistics in batches..."):
+                    _rep = pipeline.sync_league_history(_lg, _se,
+                                                        budget=int(ingest_budget))
+                st.session_state["ingest"] = _rep
+
+        _ing = st.session_state.get("ingest")
+        if _ing:
+            if _ing.get("scoreable_stored"):
+                _base = _ing.get("baseline") or {}
+                st.success(
+                    f"{_ing['scoreable_stored']} finished match(es) stored for league "
+                    f"{_ing['league_id']} season {_ing['season']} using "
+                    f"{_ing['requests']} request(s). League baseline: "
+                    + (f"{_base.get('home_goals_avg')} home / {_base.get('away_goals_avg')} "
+                       f"away goals per match from {_base.get('matches')} matches."
+                       if _base.get("available") else "not yet usable."))
+            else:
+                st.warning(f"Nothing scoreable was stored. {_ing.get('reason', '')}")
+            # Completeness is stated, not implied: a partial season scored as if whole is
+            # the one failure mode a backtest cannot detect on its own.
+            if not _ing.get("complete"):
+                st.caption("This read was partial - the season spans more pages than one "
+                           "call may follow, or a page failed. Re-run to continue; what is "
+                           "already stored is not fetched twice.")
+            for _note in _ing.get("notes") or []:
+                st.caption(f"- {_note}")
+            _st_stats = _ing.get("stats") or {}
+            if _st_stats:
+                st.caption(f"Statistics: {_st_stats.get('stored', 0)} stored, "
+                           f"{_st_stats.get('cached', 0)} already held, "
+                           f"{_st_stats.get('known_unavailable', 0)} known unavailable.")
+
     col1, col2, col3 = st.columns(3)
     with col1:
         bt_league = st.text_input("League ID filter (optional)", key="bt_league")

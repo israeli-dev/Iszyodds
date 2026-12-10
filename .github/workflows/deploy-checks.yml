@@ -34,6 +34,11 @@ jobs:
       - name: Pipeline (provider -> store -> features -> prediction)
         run: python tests/test_pipeline.py
 
+      # League-season ingestion: ~24 requests for a season, a partial read reported as
+      # partial, and a re-run that costs nothing. Drives the shared fake provider.
+      - name: League-season ingestion
+        run: python tests/test_ingest.py
+
       # Market readiness and team fairness: a missing corners dataset must not suppress a
       # supported 1X2 prediction, and a paired feature must be refused for BOTH sides when
       # only one team has it.
