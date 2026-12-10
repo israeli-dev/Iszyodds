@@ -64,7 +64,7 @@ def _requests_left():
     return provider.quota_status().get("requests_remaining")
 
 
-def ensure_statistics(fixture_ids, db_path=None):
+def ensure_statistics(fixture_ids, db_path=None, budget=None):
     """Fetch and store statistics for fixtures that do not have them yet, in batches.
 
     Per-match fetching costs one request per match: sixteen matches to give two teams a
@@ -89,10 +89,16 @@ def ensure_statistics(fixture_ids, db_path=None):
             continue
         wanted.append(str(fid))
 
-    report = {"requested": len(wanted), "requests": 0, "stored": 0,
-              "cached": skipped_cached, "known_unavailable": skipped_empty, "ok": True}
+    report = {"requested": len(wanted), "requests": 0, "stored": 0, "refused": 0,
+              "cached": skipped_cached, "known_unavailable": skipped_empty, "ok": True,
+              "refusals": []}
 
     for start in range(0, len(wanted), BATCH_SIZE):
+        if budget is not None and report["requests"] >= budget:
+            # Stopping here is the honest option: the caller asked for a cap, and a partial
+            # backfill is worth more than an exhausted quota halfway through a measurement.
+            report["truncated"] = len(wanted) - start
+            break
         batch = wanted[start:start + BATCH_SIZE]
         fixtures, reason = provider.fixtures_by_ids(batch, with_stats=True)
         report["requests"] += 1
@@ -103,12 +109,124 @@ def ensure_statistics(fixture_ids, db_path=None):
         for fx in fixtures:
             fid = fx.get("provider_fixture_id")
             stats = fx.get("statistics")
-            if stats and (stats.get("home") or stats.get("away")):
-                canonical.store_statistics(fid, stats, db_path=db_path)
+            if not (stats and (stats.get("home") or stats.get("away"))):
+                canonical.mark_stats_attempt(fid, "empty", db_path=db_path)
+                continue
+            # `store_statistics()` returns how many sides it stored, and 0 when the contract
+            # refused the block. Counting that as a success was how a schema bug could empty
+            # the statistics table while every report said "stored": 300 matches fetched,
+            # 300 reported stored, zero rows held. A refusal is now counted, recorded, and
+            # NOT marked "empty" - the provider did publish these figures, so a later run
+            # must be allowed to try again once the contract is fixed.
+            stored = canonical.store_statistics(fid, stats, db_path=db_path)
+            if stored:
                 canonical.mark_stats_attempt(fid, "stored", db_path=db_path)
                 report["stored"] += 1
             else:
-                canonical.mark_stats_attempt(fid, "empty", db_path=db_path)
+                canonical.mark_stats_attempt(fid, "refused", db_path=db_path)
+                report["refused"] += 1
+                if len(report["refusals"]) < 5:
+                    report["refusals"].append(str(fid))
+    if report["refused"]:
+        report["ok"] = False
+        report["reason"] = (f"{report['refused']} statistics block(s) were refused by the "
+                            f"data contract and NOT stored")
+    return report
+
+
+def build_league_history(league_id, season, before=None, db_path=None, budget=None,
+                         with_stats=True):
+    """Stock the store with one competition's finished season, cheaply and idempotently.
+
+    WHY THIS IS NOT A LOOP OF DAY CARDS
+    -----------------------------------
+    `backtest.run()` reads the store and never calls the provider, so a backtest is only ever
+    as good as what has been stored. The only way to stock a season used to be `sync_day()`
+    per calendar date: 380 matches over ~250 dates costs hundreds of requests against a
+    100/day plan. That is why the backtest has only ever run on simulated data.
+
+    `league_fixtures()` answers the whole competition in one logical read (paged, and the
+    provider returns 100 rows per page, so a complete Premier League season is 4 pages). One
+    season therefore costs 1-4 requests for the fixtures plus one per 20-match batch for the
+    statistics - about 24 in total.
+
+    WHAT IT DOES NOT DO
+    -------------------
+    It does not predict, and it does not decide whether the result is trustworthy. It also
+    does not paper over a partial read: if the season spans more pages than may be read, the
+    report says so and `complete` is False. A backtest run on a silent third of a season
+    would look complete and would not be.
+
+    Bounded by `budget` (provider requests) and re-runnable: fixtures already stored are
+    updated in place and statistics already fetched are skipped, so a second run costs one
+    request and changes nothing.
+    """
+    report = {
+        "league_id": league_id, "season": season, "requests": 0, "ok": True,
+        "complete": False, "already_stored": 0, "fixtures_stored": 0, "finished": 0,
+        "stats": {}, "baseline": None, "scoreable_stored": 0, "reason": "", "notes": [],
+    }
+    if not league_id or not season:
+        report.update(ok=False, reason="a league id and a season are required")
+        return report
+
+    season = int(season)
+    before = str(before)[:10] if before else None
+
+    # Finished fixtures carrying both team ids are what the feature layer needs. Counting
+    # any other kind would let a store full of scheduled fixtures look like data.
+    with canonical.connect(db_path) as conn:
+        report["already_stored"] = conn.execute(
+            "SELECT COUNT(*) AS n FROM fixtures WHERE status='finished' AND league_id=? "
+            "AND season=? AND home_team_id IS NOT NULL AND away_team_id IS NOT NULL",
+            (int(league_id), season)).fetchone()["n"]
+
+    fixtures, reason = provider.league_fixtures(
+        league_id, season, before=before, only_finished=True)
+    report["requests"] += 1
+    if fixtures is None:
+        report.update(ok=False, reason=reason or "provider returned no league fixtures")
+        report["baseline"] = features.league_baseline(league_id, season, db_path=db_path)
+        return report
+    # A non-empty reason here means the paging bound was hit or a page failed: what we hold
+    # is a subset, and the report must not imply otherwise.
+    if reason:
+        report["notes"].append(f"partial read: {reason}")
+        report["reason"] = reason
+    else:
+        report["complete"] = True
+
+    finished = [f for f in fixtures if f.get("status") == "finished"]
+    report["finished"] = len(finished)
+    if finished:
+        counts = canonical.store_fixtures(finished, kind=f"league:{league_id}:{season}",
+                                          db_path=db_path)
+        report["fixtures_stored"] = counts["inserted"] + counts["updated"]
+
+    if with_stats and finished:
+        remaining = None if budget is None else max(budget - report["requests"], 0)
+        stats = ensure_statistics([f.get("provider_fixture_id") for f in finished],
+                                  db_path=db_path, budget=remaining)
+        report["stats"] = stats
+        report["requests"] += stats.get("requests", 0)
+        if stats.get("truncated"):
+            report["notes"].append(
+                f"{stats['truncated']} fixture(s) still lack statistics - re-run to "
+                f"continue; already-fetched matches are not fetched again")
+    elif with_stats:
+        report["stats"] = {"requested": 0, "requests": 0, "stored": 0}
+
+    baseline = features.league_baseline(league_id, season, db_path=db_path)
+    report["baseline"] = baseline
+    if not baseline.get("available"):
+        report["notes"].append(
+            f"league baseline not yet usable: {baseline.get('reason', 'too few matches')}")
+
+    with canonical.connect(db_path) as conn:
+        report["scoreable_stored"] = conn.execute(
+            "SELECT COUNT(*) AS n FROM fixtures WHERE status='finished' AND league_id=? "
+            "AND season=? AND home_goals IS NOT NULL AND away_goals IS NOT NULL",
+            (int(league_id), season)).fetchone()["n"]
     return report
 
 

@@ -320,6 +320,22 @@ def main() -> int:
         check(_no_xg["xg_per_game"] is None,
               "a team with no published xG reports None, never a zero")
 
+        # ---- the passes bound, and a limit that is honoured ----
+        import data_schema as _ds
+        _ok, _m, _err = _ds.validate_statistics(
+            {"home": {"passes_total": 420, "passes_accurate": 350, "shots_total": 12},
+             "away": {"passes_total": 360, "passes_accurate": 300, "shots_total": 9}})
+        check(_ok, f"a realistic passing volume passes the contract ({_err})")
+        _bad, _m2, _e2 = _ds.validate_statistics({"home": {"passes_total": 9000}})
+        check(not _bad, "a season-total pass count is still refused")
+        check(_ds.MAX_PASSES > _ds.MAX_COUNT,
+              "passing volume is judged against its own bound, not the generic count")
+        import inspect as _inspect
+        import backtest as _bt
+        _src = _inspect.getsource(_bt.run)
+        check("rows[:int(limit)]" in _src,
+              "backtest.run actually truncates to `limit` - it used to ignore it")
+
         # ---- the readiness vocabulary is exactly four words ----
         import markets as _mk
         check(_mk.STATES == ("READY", "LIMITED", "INSUFFICIENT_DATA", "UNAVAILABLE"),
