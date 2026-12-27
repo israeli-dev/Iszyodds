@@ -215,7 +215,7 @@ with st.sidebar:
         st.caption("Database: `iszyodds.db` (local file, excluded from git)")
 
     st.divider()
-    st.caption("Questions or feedback? [+2348109286196](https://wa.me/2348109286196)")
+    st.caption("My WhatsApp number: [+2348109286196](https://wa.me/2348109286196)")
 
 st.title("⚽ IszyPred")
 st.caption("Predictions computed from verified match statistics. No model invents a "
